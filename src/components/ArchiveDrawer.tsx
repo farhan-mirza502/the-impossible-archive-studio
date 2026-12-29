@@ -9,12 +9,22 @@ interface ArchiveDrawerProps {
   onClose: () => void;
 }
 
+const FOCUSABLE_SELECTOR =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
+
 export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
   const location = useLocation();
+  const drawerRef = useRef<HTMLElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const restoreFocusOnCloseRef = useRef(true);
 
   useEffect(() => {
     if (!open) return;
+
+    restoreFocusOnCloseRef.current = true;
+    previousFocusRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
 
     const previousOverflow = document.body.style.overflow;
     document.body.style.overflow = 'hidden';
@@ -22,7 +32,31 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
 
     const handleKeyDown = (event: KeyboardEvent) => {
       if (event.key === 'Escape') {
+        event.preventDefault();
         onClose();
+        return;
+      }
+
+      if (event.key === 'Tab' && drawerRef.current) {
+        const focusable = Array.from(
+          drawerRef.current.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR),
+        ).filter((el) => el.offsetParent !== null);
+
+        if (focusable.length === 0) return;
+
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        const active = document.activeElement;
+
+        if (event.shiftKey) {
+          if (active === first || !drawerRef.current.contains(active)) {
+            event.preventDefault();
+            last.focus();
+          }
+        } else if (active === last || !drawerRef.current.contains(active)) {
+          event.preventDefault();
+          first.focus();
+        }
       }
     };
 
@@ -30,10 +64,19 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
     return () => {
       document.body.style.overflow = previousOverflow;
       window.removeEventListener('keydown', handleKeyDown);
+      if (restoreFocusOnCloseRef.current && previousFocusRef.current?.isConnected) {
+        previousFocusRef.current.focus();
+      }
+      previousFocusRef.current = null;
     };
   }, [open, onClose]);
 
   if (!open) return null;
+
+  const handleLinkClick = () => {
+    restoreFocusOnCloseRef.current = false;
+    onClose();
+  };
 
   const creativeModules = DRAWER_MODULES.filter((mod) => mod.id !== 'system');
   const systemModule = DRAWER_MODULES.find((mod) => mod.id === 'system');
@@ -46,6 +89,7 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
         aria-hidden="true"
       />
       <section
+        ref={drawerRef}
         id="archive-drawer"
         className="sheet"
         role="dialog"
@@ -84,7 +128,7 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
                     id={`drawer-link-${mod.id}`}
                     to={mod.route}
                     className={`drawer-link${isActive ? ' drawer-link--active' : ''}`}
-                    onClick={onClose}
+                    onClick={handleLinkClick}
                   >
                     <span className="drawer-link__icon">
                       <ModuleIcon id={mod.id} size={17} />
@@ -109,7 +153,7 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
                   id="drawer-link-system"
                   to={systemModule.route}
                   className={`drawer-link${location.pathname === systemModule.route ? ' drawer-link--active' : ''}`}
-                  onClick={onClose}
+                  onClick={handleLinkClick}
                 >
                   <span className="drawer-link__icon">
                     <ModuleIcon id={systemModule.id} size={17} />

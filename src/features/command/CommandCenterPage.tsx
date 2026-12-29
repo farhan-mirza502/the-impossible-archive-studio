@@ -223,12 +223,24 @@ export function CommandCenterPage() {
                     <div className="kv-row">
                       <span className="kv-row__key">Last JSON Backup</span>
                       <span className="kv-row__val">
-                        {overview.data.health.meta?.lastBackupAt ?? 'Pending Stage 2'}
+                        {overview.data.health.meta?.lastBackupAt ?? 'None — no backup exists'}
                       </span>
                     </div>
                     <div className="kv-row">
                       <span className="kv-row__key">Drive Root (Phase A)</span>
                       <span className="kv-row__val">{DRIVE_ROOT_FOLDER}</span>
+                    </div>
+                  </div>
+
+                  <div className="notice-banner" role="note" aria-label="Local-only storage warning">
+                    <HardDrive size={16} className="notice-banner__icon" aria-hidden="true" />
+                    <div className="stack-sm" style={{ gap: '2px' }}>
+                      <span className="entry-row__title">Local-only · not cloud-synchronised</span>
+                      <p className="body-muted">
+                        {overview.data.health.meta?.lastBackupAt
+                          ? 'Data stays on this browser only and is not synced to any cloud account.'
+                          : 'No backup exists yet. Clearing browser data or losing this device will erase local records until Stage 2 JSON backup export is active.'}
+                      </p>
                     </div>
                   </div>
 
