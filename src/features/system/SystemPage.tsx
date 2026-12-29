@@ -59,12 +59,24 @@ export function SystemPage() {
 
       {overview.status === 'ready' && overview.data ? (
         <>
+          <section className="notice-banner" role="note" aria-label="Local-only storage warning">
+            <ShieldCheck size={18} className="notice-banner__icon" aria-hidden="true" />
+            <div className="stack-sm" style={{ gap: '4px' }}>
+              <span className="entry-row__title">Local browser data is not cloud-synchronised</span>
+              <p className="body-muted">
+                {overview.data.health.meta?.lastBackupAt
+                  ? `Last recorded JSON backup: ${overview.data.health.meta.lastBackupAt}. Records stay inside this browser until you export backups to Google Drive.`
+                  : 'No backup exists yet. Clearing Chrome site data, switching browsers, or losing this device will erase local records. JSON export/import and rollback snapshots arrive in Stage 2.'}
+              </p>
+            </div>
+          </section>
+
           <section className="panel stack-md" aria-labelledby="db-health-heading">
             <div className="section-header" style={{ marginBottom: 0 }}>
               <h2 id="db-health-heading" className="section-heading">
                 IndexedDB Health
               </h2>
-              <span className="badge badge--ok">Online · Local</span>
+              <span className="badge badge--ok">Local · Ready</span>
             </div>
 
             <div>
@@ -99,8 +111,16 @@ export function SystemPage() {
                 </span>
               </div>
               <div className="kv-row">
+                <span className="kv-row__key">Last JSON Backup</span>
+                <span className="kv-row__val">
+                  {overview.data.health.meta?.lastBackupAt ?? 'None — no backup exists'}
+                </span>
+              </div>
+              <div className="kv-row">
                 <span className="kv-row__key">Revisions Stored</span>
-                <span className="kv-row__val">{overview.data.counts.revisions}</span>
+                <span className="kv-row__val">
+                  {overview.data.counts.revisions} (active in Stage 2)
+                </span>
               </div>
               <div className="kv-row">
                 <span className="kv-row__key">Soft-Deleted (Trash)</span>
