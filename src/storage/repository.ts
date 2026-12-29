@@ -4,6 +4,7 @@ import { ARCHIVE_SCHEMA_VERSION, type StudioMetaRecord } from '@/domain/schemas'
 import { WORKFLOW_STAGES } from '@/domain/workflow';
 import { DRIVE_ROOT_FOLDER } from '@/integrations/drive';
 import type {
+  PendingApprovalItem,
   StorageAdapter,
   StorageHealth,
   StudioCounts,
@@ -26,24 +27,26 @@ function formatError(err: unknown): string {
 }
 
 export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
-  const existing = await db.studioMeta.get('primary');
-  if (existing) return existing;
+  return db.transaction('rw', db.studioMeta, async () => {
+    const existing = await db.studioMeta.get('primary');
+    if (existing) return existing;
 
-  const initial: StudioMetaRecord = {
-    key: 'primary',
-    schemaVersion: ARCHIVE_SCHEMA_VERSION,
-    lastBackupAt: null,
-    lastBackupRecordCount: null,
-    driveRootFolder: DRIVE_ROOT_FOLDER,
-    updatedAt: new Date().toISOString(),
-  };
+    const initial: StudioMetaRecord = {
+      key: 'primary',
+      schemaVersion: ARCHIVE_SCHEMA_VERSION,
+      lastBackupAt: null,
+      lastBackupRecordCount: null,
+      driveRootFolder: DRIVE_ROOT_FOLDER,
+      updatedAt: new Date().toISOString(),
+    };
 
-  await db.studioMeta.put(initial);
-  return initial;
+    await db.studioMeta.put(initial);
+    return initial;
+  });
 }
 
 export async function readStorageHealth(): Promise<StorageHealth> {
-  const meta = await ensureStudioMeta();
+  const meta = (await db.studioMeta.get('primary')) ?? null;
 
   let persisted: boolean | null = null;
   let usageBytes: number | null = null;
@@ -67,7 +70,7 @@ export async function readStorageHealth(): Promise<StorageHealth> {
   return {
     available: true,
     databaseName: DATABASE_NAME,
-    schemaVersion: meta.schemaVersion,
+    schemaVersion: meta?.schemaVersion ?? ARCHIVE_SCHEMA_VERSION,
     persisted,
     usageBytes,
     quotaBytes,
@@ -136,20 +139,59 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     (publishingRecords.length - activePublishing.length) +
     (analyticsRecords.length - activeAnalytics.length);
 
-  const pendingApprovals =
-    activeBible.filter((r) => r.approvalStatus === 'pending_review').length +
-    activeCharacters.filter((r) => r.approvalStatus === 'pending_review').length +
-    activeScripts.filter((r) => r.approvalStatus === 'pending_review').length +
-    activeEpisodes.filter(
-      (r) =>
-        r.approvalStatus === 'pending_review' ||
-        r.stage === 'Review' ||
-        r.stage === 'Quality Control',
-    ).length;
+  const pendingApprovalItems: PendingApprovalItem[] = [
+    ...activeEpisodes
+      .filter(
+        (r) =>
+          r.approvalStatus === 'pending_review' ||
+          r.stage === 'Review' ||
+          r.stage === 'Quality Control',
+      )
+      .map((r) => ({
+        id: r.id,
+        archiveCode: r.archiveCode,
+        title: r.title,
+        moduleLabel: 'Episode',
+        reason: r.stage === 'Review' || r.stage === 'Quality Control' ? r.stage : 'Pending review',
+        route: '/episodes',
+      })),
+    ...activeScripts
+      .filter((r) => r.approvalStatus === 'pending_review')
+      .map((r) => ({
+        id: r.id,
+        archiveCode: r.archiveCode,
+        title: r.title,
+        moduleLabel: 'Script',
+        reason: 'Pending review',
+        route: '/scripts',
+      })),
+    ...activeBible
+      .filter((r) => r.approvalStatus === 'pending_review')
+      .map((r) => ({
+        id: r.id,
+        archiveCode: r.archiveCode,
+        title: r.title,
+        moduleLabel: 'Universe Bible',
+        reason: 'Pending review',
+        route: '/bible',
+      })),
+    ...activeCharacters
+      .filter((r) => r.approvalStatus === 'pending_review')
+      .map((r) => ({
+        id: r.id,
+        archiveCode: r.archiveCode,
+        title: r.name,
+        moduleLabel: 'Character',
+        reason: 'Pending review',
+        route: '/characters',
+      })),
+  ];
 
   const workflowCounts = emptyWorkflowCounts();
   for (const episode of activeEpisodes) {
-    workflowCounts[episode.stage] = (workflowCounts[episode.stage] ?? 0) + 1;
+    if (Object.prototype.hasOwnProperty.call(workflowCounts, episode.stage)) {
+      workflowCounts[episode.stage] += 1;
+    }
   }
 
   const counts: StudioCounts = {
@@ -164,12 +206,13 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     analyticsRecords: activeAnalytics.length,
     revisions: revisionsCount,
     trashedRecords,
-    pendingApprovals,
+    pendingApprovals: pendingApprovalItems.length,
   };
 
   return {
     counts,
     workflowCounts,
+    pendingApprovalItems,
     recentActivity,
     health,
   };

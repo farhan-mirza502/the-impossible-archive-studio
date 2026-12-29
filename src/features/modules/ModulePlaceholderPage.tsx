@@ -18,16 +18,16 @@ const COUNT_KEY_BY_MODULE: Partial<Record<ModuleId, keyof StudioCounts>> = {
   analytics: 'analyticsRecords',
 };
 
-const EMPTY_NOUN_BY_MODULE: Partial<Record<ModuleId, string>> = {
-  ideas: 'ideas',
-  bible: 'universe bible entries',
-  characters: 'characters',
-  scripts: 'scripts',
-  episodes: 'episodes',
-  assets: 'assets',
-  prompts: 'prompts',
-  publishing: 'publishing entries',
-  analytics: 'analytics entries',
+const NOUN_BY_MODULE: Partial<Record<ModuleId, { singular: string; plural: string }>> = {
+  ideas: { singular: 'idea', plural: 'ideas' },
+  bible: { singular: 'universe bible entry', plural: 'universe bible entries' },
+  characters: { singular: 'character', plural: 'characters' },
+  scripts: { singular: 'script', plural: 'scripts' },
+  episodes: { singular: 'episode', plural: 'episodes' },
+  assets: { singular: 'asset', plural: 'assets' },
+  prompts: { singular: 'prompt', plural: 'prompts' },
+  publishing: { singular: 'publishing entry', plural: 'publishing entries' },
+  analytics: { singular: 'analytics entry', plural: 'analytics entries' },
 };
 
 interface ModulePlaceholderPageProps {
@@ -39,7 +39,12 @@ export function ModulePlaceholderPage({ moduleId }: ModulePlaceholderPageProps) 
   const overview = useStudioOverview();
   const countKey = COUNT_KEY_BY_MODULE[moduleId];
   const recordCount = countKey && overview.data ? overview.data.counts[countKey] : 0;
-  const emptyNoun = EMPTY_NOUN_BY_MODULE[moduleId] ?? `${mod.shortLabel.toLowerCase()} records`;
+  const nouns = NOUN_BY_MODULE[moduleId] ?? {
+    singular: `${mod.shortLabel.toLowerCase()} record`,
+    plural: `${mod.shortLabel.toLowerCase()} records`,
+  };
+  const countNoun = recordCount === 1 ? nouns.singular : nouns.plural;
+  const recordBadge = recordCount === 1 ? '1 local record' : `${recordCount} local records`;
 
   return (
     <div className="stack-lg">
@@ -69,11 +74,19 @@ export function ModulePlaceholderPage({ moduleId }: ModulePlaceholderPageProps) 
       {overview.status === 'ready' ? (
         <EmptyState
           icon={<ModuleIcon id={moduleId} size={20} />}
-          title={`No ${emptyNoun} yet`}
-          description={`The IndexedDB table and Zod schema for ${mod.title} are initialized in Stage 1. Full creation, editing, revision history, and filtering arrive in ${mod.plannedStage}.`}
+          title={
+            recordCount === 0
+              ? `No ${nouns.plural} yet`
+              : `${recordCount} ${countNoun} stored locally`
+          }
+          description={
+            recordCount === 0
+              ? `The IndexedDB table and Zod schema for ${mod.title} are initialized in Stage 1. Full creation, editing, revision history, and filtering arrive in ${mod.plannedStage}.`
+              : `Your local IndexedDB store already contains ${recordBadge} for ${mod.title}. The list viewer, editor, revision history, and filtering arrive in ${mod.plannedStage}.`
+          }
           badges={
             <>
-              <span className="archive-id">{recordCount} local records</span>
+              <span className="archive-id">{recordBadge}</span>
               <span className="archive-id">{mod.plannedStage}</span>
             </>
           }

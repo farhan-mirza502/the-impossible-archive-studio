@@ -28,9 +28,19 @@ export interface StorageHealth {
   meta: StudioMetaRecord | null;
 }
 
+export interface PendingApprovalItem {
+  id: string;
+  archiveCode: string;
+  title: string;
+  moduleLabel: string;
+  reason: string;
+  route: string;
+}
+
 export interface StudioOverviewSnapshot {
   counts: StudioCounts;
   workflowCounts: WorkflowStageCounts;
+  pendingApprovalItems: PendingApprovalItem[];
   recentActivity: ActivityEventRecord[];
   health: StorageHealth;
 }

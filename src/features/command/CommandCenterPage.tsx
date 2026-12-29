@@ -130,11 +130,29 @@ export function CommandCenterPage() {
                     {overview.data.counts.pendingApprovals} OPEN
                   </span>
                 </div>
-                <EmptyState
-                  icon={<CheckCircle2 size={19} strokeWidth={1.6} />}
-                  title="No items awaiting approval"
-                  description="When scripts, canon rules, characters, or episodes reach Review or Quality Control, sign-off gates will appear here."
-                />
+                {overview.data.pendingApprovalItems.length === 0 ? (
+                  <EmptyState
+                    icon={<CheckCircle2 size={19} strokeWidth={1.6} />}
+                    title="No items awaiting approval"
+                    description="When scripts, canon rules, characters, or episodes reach Review or Quality Control, sign-off gates will appear here."
+                  />
+                ) : (
+                  <ul className="entry-list">
+                    {overview.data.pendingApprovalItems.map((item) => (
+                      <li key={`${item.moduleLabel}-${item.id}`}>
+                        <Link to={item.route} className="entry-row entry-row--interactive">
+                          <div className="entry-row__body">
+                            <span className="entry-row__title">{item.title}</span>
+                            <span className="entry-row__sub">
+                              {item.archiveCode} · {item.moduleLabel} · {item.reason}
+                            </span>
+                          </div>
+                          <ArrowRight size={15} color="#B08A55" aria-hidden="true" />
+                        </Link>
+                      </li>
+                    ))}
+                  </ul>
+                )}
               </section>
 
               <section aria-labelledby="activity-heading" className="stack-sm">
@@ -248,8 +266,8 @@ export function CommandCenterPage() {
                     <div className="entry-row__body">
                       <span className="entry-row__title">Review Stage 1 on Android</span>
                       <span className="entry-row__sub">
-                        Verify navigation, typography, Archive drawer, and offline boot before
-                        approving Stage 2.
+                        Verify navigation, typography, Archive drawer, and local storage diagnostics
+                        before approving Stage 2.
                       </span>
                     </div>
                   </li>
