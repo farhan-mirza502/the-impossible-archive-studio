@@ -1,0 +1,259 @@
+import { useCallback, useEffect, useState } from 'react';
+import { useLiveQuery } from 'dexie-react-hooks';
+import { ARCHIVE_SCHEMA_VERSION, type StudioMetaRecord } from '@/domain/schemas';
+import { WORKFLOW_STAGES } from '@/domain/workflow';
+import { DRIVE_ROOT_FOLDER } from '@/integrations/drive';
+import type {
+  StorageAdapter,
+  StorageHealth,
+  StudioCounts,
+  StudioOverviewSnapshot,
+  WorkflowStageCounts,
+} from './adapter';
+import { DATABASE_NAME, db } from './database';
+
+function emptyWorkflowCounts(): WorkflowStageCounts {
+  return Object.fromEntries(WORKFLOW_STAGES.map((stage) => [stage, 0])) as WorkflowStageCounts;
+}
+
+function isActiveRecord(record: { deletedAt?: string | null }): boolean {
+  return record.deletedAt == null;
+}
+
+function formatError(err: unknown): string {
+  if (err instanceof Error && err.message) return err.message;
+  return 'Unable to access local browser storage (IndexedDB).';
+}
+
+export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
+  const existing = await db.studioMeta.get('primary');
+  if (existing) return existing;
+
+  const initial: StudioMetaRecord = {
+    key: 'primary',
+    schemaVersion: ARCHIVE_SCHEMA_VERSION,
+    lastBackupAt: null,
+    lastBackupRecordCount: null,
+    driveRootFolder: DRIVE_ROOT_FOLDER,
+    updatedAt: new Date().toISOString(),
+  };
+
+  await db.studioMeta.put(initial);
+  return initial;
+}
+
+export async function readStorageHealth(): Promise<StorageHealth> {
+  const meta = await ensureStudioMeta();
+
+  let persisted: boolean | null = null;
+  let usageBytes: number | null = null;
+  let quotaBytes: number | null = null;
+
+  if (typeof navigator !== 'undefined' && navigator.storage) {
+    try {
+      if (typeof navigator.storage.persisted === 'function') {
+        persisted = await navigator.storage.persisted();
+      }
+      if (typeof navigator.storage.estimate === 'function') {
+        const estimate = await navigator.storage.estimate();
+        usageBytes = typeof estimate.usage === 'number' ? estimate.usage : null;
+        quotaBytes = typeof estimate.quota === 'number' ? estimate.quota : null;
+      }
+    } catch {
+      // Storage Manager API may be restricted in private browsing contexts.
+    }
+  }
+
+  return {
+    available: true,
+    databaseName: DATABASE_NAME,
+    schemaVersion: meta.schemaVersion,
+    persisted,
+    usageBytes,
+    quotaBytes,
+    meta,
+  };
+}
+
+export async function requestPersistentStorage(): Promise<boolean | null> {
+  if (typeof navigator === 'undefined' || !navigator.storage?.persist) {
+    return null;
+  }
+  try {
+    return await navigator.storage.persist();
+  } catch {
+    return false;
+  }
+}
+
+export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
+  const [
+    ideas,
+    universeEntries,
+    characters,
+    scripts,
+    episodes,
+    assets,
+    prompts,
+    publishingRecords,
+    analyticsRecords,
+    revisionsCount,
+    recentActivity,
+    health,
+  ] = await Promise.all([
+    db.ideas.toArray(),
+    db.universeEntries.toArray(),
+    db.characters.toArray(),
+    db.scripts.toArray(),
+    db.episodes.toArray(),
+    db.assets.toArray(),
+    db.prompts.toArray(),
+    db.publishingRecords.toArray(),
+    db.analyticsRecords.toArray(),
+    db.revisions.count(),
+    db.activity.orderBy('createdAt').reverse().limit(8).toArray(),
+    readStorageHealth(),
+  ]);
+
+  const activeIdeas = ideas.filter(isActiveRecord);
+  const activeBible = universeEntries.filter(isActiveRecord);
+  const activeCharacters = characters.filter(isActiveRecord);
+  const activeScripts = scripts.filter(isActiveRecord);
+  const activeEpisodes = episodes.filter(isActiveRecord);
+  const activeAssets = assets.filter(isActiveRecord);
+  const activePrompts = prompts.filter(isActiveRecord);
+  const activePublishing = publishingRecords.filter(isActiveRecord);
+  const activeAnalytics = analyticsRecords.filter(isActiveRecord);
+
+  const trashedRecords =
+    ideas.length - activeIdeas.length +
+    (universeEntries.length - activeBible.length) +
+    (characters.length - activeCharacters.length) +
+    (scripts.length - activeScripts.length) +
+    (episodes.length - activeEpisodes.length) +
+    (assets.length - activeAssets.length) +
+    (prompts.length - activePrompts.length) +
+    (publishingRecords.length - activePublishing.length) +
+    (analyticsRecords.length - activeAnalytics.length);
+
+  const pendingApprovals =
+    activeBible.filter((r) => r.approvalStatus === 'pending_review').length +
+    activeCharacters.filter((r) => r.approvalStatus === 'pending_review').length +
+    activeScripts.filter((r) => r.approvalStatus === 'pending_review').length +
+    activeEpisodes.filter(
+      (r) =>
+        r.approvalStatus === 'pending_review' ||
+        r.stage === 'Review' ||
+        r.stage === 'Quality Control',
+    ).length;
+
+  const workflowCounts = emptyWorkflowCounts();
+  for (const episode of activeEpisodes) {
+    workflowCounts[episode.stage] = (workflowCounts[episode.stage] ?? 0) + 1;
+  }
+
+  const counts: StudioCounts = {
+    ideas: activeIdeas.length,
+    universeEntries: activeBible.length,
+    characters: activeCharacters.length,
+    scripts: activeScripts.length,
+    episodes: activeEpisodes.length,
+    assets: activeAssets.length,
+    prompts: activePrompts.length,
+    publishingRecords: activePublishing.length,
+    analyticsRecords: activeAnalytics.length,
+    revisions: revisionsCount,
+    trashedRecords,
+    pendingApprovals,
+  };
+
+  return {
+    counts,
+    workflowCounts,
+    recentActivity,
+    health,
+  };
+}
+
+export const dexieStorageAdapter: StorageAdapter = {
+  ensureInitialized: ensureStudioMeta,
+  getOverviewSnapshot: readOverviewSnapshot,
+  requestPersistence: requestPersistentStorage,
+};
+
+export interface AsyncState<T> {
+  status: 'loading' | 'ready' | 'error';
+  data: T | null;
+  error: string | null;
+  retry: () => void;
+}
+
+/**
+ * Reactive IndexedDB overview hook with explicit loading and error states.
+ * Never returns fabricated fallback records when the database is empty or fails.
+ */
+export function useStudioOverview(): AsyncState<StudioOverviewSnapshot> {
+  const [attempt, setAttempt] = useState(0);
+  const [queryError, setQueryError] = useState<string | null>(null);
+
+  const retry = useCallback(() => {
+    setQueryError(null);
+    setAttempt((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    if (typeof indexedDB === 'undefined') {
+      setQueryError('IndexedDB is unavailable in this browser environment.');
+      return;
+    }
+    let cancelled = false;
+    void dexieStorageAdapter.ensureInitialized().catch((err: unknown) => {
+      if (!cancelled) {
+        setQueryError(formatError(err));
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [attempt]);
+
+  const result = useLiveQuery(
+    async (): Promise<
+      { ok: true; data: StudioOverviewSnapshot } | { ok: false; error: string }
+    > => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          return { ok: false, error: 'IndexedDB is unavailable in this browser environment.' };
+        }
+        const snapshot = await dexieStorageAdapter.getOverviewSnapshot();
+        return { ok: true, data: snapshot };
+      } catch (err) {
+        return { ok: false, error: formatError(err) };
+      }
+    },
+    [attempt],
+  );
+
+  if (queryError) {
+    return { status: 'error', data: null, error: queryError, retry };
+  }
+
+  if (result === undefined) {
+    return { status: 'loading', data: null, error: null, retry };
+  }
+
+  if (!result.ok) {
+    return { status: 'error', data: null, error: result.error, retry };
+  }
+
+  return { status: 'ready', data: result.data, error: null, retry };
+}
+
+export function formatBytes(bytes: number | null): string {
+  if (bytes === null) return 'Unavailable';
+  if (bytes === 0) return '0 B';
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}

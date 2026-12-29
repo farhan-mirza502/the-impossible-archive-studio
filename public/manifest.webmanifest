@@ -1,0 +1,19 @@
+{
+  "name": "TIA STUDIO — The Impossible Archive",
+  "short_name": "TIA Studio",
+  "description": "Mobile-first production-management studio for THE IMPOSSIBLE ARCHIVE.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait-primary",
+  "background_color": "#151515",
+  "theme_color": "#151515",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
