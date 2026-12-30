@@ -7,7 +7,7 @@ import { WORKFLOW_STAGES } from './workflow';
  */
 export const ARCHIVE_SCHEMA_VERSION = 1 as const;
 
-export const isoTimestampSchema = z.string().datetime({ offset: true });
+export const isoTimestampSchema = z.iso.datetime({ offset: true });
 
 export const baseRecordSchema = z.object({
   id: z.string().min(1),
@@ -15,7 +15,7 @@ export const baseRecordSchema = z.object({
   createdAt: isoTimestampSchema,
   updatedAt: isoTimestampSchema,
   deletedAt: isoTimestampSchema.nullable().default(null),
-  revision: z.number().int().min(1).default(1),
+  revision: z.int().min(1).default(1),
 });
 
 export const approvalStatusSchema = z.enum([
@@ -30,7 +30,7 @@ export const ideaSchema = baseRecordSchema.extend({
   genre: z.string().max(60).default(''),
   hook: z.string().max(400).default(''),
   premise: z.string().default(''),
-  rating: z.number().int().min(1).max(5).nullable().default(null),
+  rating: z.int().min(1).max(5).nullable().default(null),
   status: z.enum(['spark', 'developing', 'shortlisted', 'promoted', 'archived']).default('spark'),
   notes: z.string().default(''),
 });
@@ -69,12 +69,12 @@ export const scriptSchema = baseRecordSchema.extend({
   narration: z.string().default(''),
   editorialFeedback: z.string().default(''),
   approvalStatus: approvalStatusSchema.default('draft'),
-  estimatedDurationSec: z.number().int().min(0).nullable().default(null),
+  estimatedDurationSec: z.int().min(0).nullable().default(null),
 });
 
 export const sceneSchema = z.object({
   id: z.string().min(1),
-  order: z.number().int().min(1),
+  order: z.int().min(1),
   title: z.string().min(1).max(140),
   summary: z.string().default(''),
   shots: z.array(z.string()).default([]),
@@ -109,7 +109,7 @@ export const episodeSchema = baseRecordSchema.extend({
 export const assetSchema = baseRecordSchema.extend({
   title: z.string().min(1).max(160),
   assetType: z.enum(['image', 'audio', 'video', 'reference_sheet', 'document', 'other']),
-  driveUrl: z.string().url(),
+  driveUrl: z.url(),
   driveFileId: z.string().nullable().default(null),
   folderPath: z.string().default(''),
   mimeType: z.string().default(''),
@@ -141,13 +141,13 @@ export const analyticsRecordSchema = baseRecordSchema.extend({
   episodeId: z.string().min(1),
   platform: z.enum(['youtube', 'instagram', 'facebook']),
   recordedForDate: z.string().min(1),
-  views: z.number().int().min(0).default(0),
+  views: z.int().min(0).default(0),
   averageViewDurationSec: z.number().min(0).nullable().default(null),
   viewedPercent: z.number().min(0).max(100).nullable().default(null),
   swipedPercent: z.number().min(0).max(100).nullable().default(null),
   retentionSummary: z.string().default(''),
-  subscribersGained: z.number().int().min(0).default(0),
-  commentsCount: z.number().int().min(0).default(0),
+  subscribersGained: z.int().min(0).default(0),
+  commentsCount: z.int().min(0).default(0),
 });
 
 export const entityTypeSchema = z.enum([
@@ -166,7 +166,7 @@ export const revisionSnapshotSchema = z.object({
   id: z.string().min(1),
   entityType: entityTypeSchema,
   entityId: z.string().min(1),
-  revision: z.number().int().min(1),
+  revision: z.int().min(1),
   snapshotJson: z.string().min(2),
   reason: z.string().default('save'),
   createdAt: isoTimestampSchema,
@@ -184,9 +184,9 @@ export const activityEventSchema = z.object({
 
 export const studioMetaSchema = z.object({
   key: z.literal('primary'),
-  schemaVersion: z.number().int().min(1),
+  schemaVersion: z.int().min(1),
   lastBackupAt: isoTimestampSchema.nullable().default(null),
-  lastBackupRecordCount: z.number().int().min(0).nullable().default(null),
+  lastBackupRecordCount: z.int().min(0).nullable().default(null),
   driveRootFolder: z.string().default('/THE_IMPOSSIBLE_ARCHIVE'),
   updatedAt: isoTimestampSchema,
 });
