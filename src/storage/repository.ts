@@ -46,7 +46,20 @@ export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
 }
 
 export async function readStorageHealth(): Promise<StorageHealth> {
+  if (typeof indexedDB === 'undefined') {
+    return {
+      available: false,
+      databaseName: DATABASE_NAME,
+      schemaVersion: ARCHIVE_SCHEMA_VERSION,
+      persisted: null,
+      usageBytes: null,
+      quotaBytes: null,
+      meta: null,
+    };
+  }
+
   const meta = (await db.studioMeta.get('primary')) ?? null;
+  const available = db.isOpen();
 
   let persisted: boolean | null = null;
   let usageBytes: number | null = null;
@@ -68,7 +81,7 @@ export async function readStorageHealth(): Promise<StorageHealth> {
   }
 
   return {
-    available: true,
+    available,
     databaseName: DATABASE_NAME,
     schemaVersion: meta?.schemaVersion ?? ARCHIVE_SCHEMA_VERSION,
     persisted,
