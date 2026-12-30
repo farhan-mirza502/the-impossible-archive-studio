@@ -19,8 +19,9 @@ export const DATABASE_NAME = 'tia_studio_archive_v1';
 
 /**
  * Local-first IndexedDB database powered by Dexie.
- * Schema v1 provisions all 10 studio module stores plus append-only revisions,
- * lightweight activity events, and technical studio metadata.
+ * Schema v1 provisions 12 object stores: 9 data module stores (Command Center
+ * aggregates from them and has no store of its own) plus 3 supporting stores
+ * for append-only revisions, lightweight activity events, and studio metadata.
  *
  * Soft-delete invariant: module records keep `deletedAt: string | null`.
  * Active queries filter strictly where `deletedAt === null`.
