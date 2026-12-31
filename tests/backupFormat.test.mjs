@@ -126,7 +126,7 @@ describe('isSafeHttpUrl & validateRecordSafety', () => {
 });
 
 describe('checkRelationshipIntegrity', () => {
-  it('flags missing and trashed references accurately', () => {
+  it('flags missing, trashed, and trashed-source references accurately', () => {
     const stores = makeEmptyStores();
     stores.ideas.push({ id: 'idea-trashed', archiveCode: 'IDEA-1', deletedAt: '2026-12-31T10:00:00.000Z' });
     stores.episodes.push({
@@ -138,11 +138,61 @@ describe('checkRelationshipIntegrity', () => {
       deletedAt: null,
     });
     stores.scripts.push({ id: 'scr-1', archiveCode: 'SCR-001', episodeId: 'ep-missing', deletedAt: null });
+    stores.publishingRecords.push({
+      id: 'pub-trashed',
+      archiveCode: 'PUB-001',
+      episodeId: 'ep-gone',
+      deletedAt: '2026-12-31T10:00:00.000Z',
+    });
 
     const issues = fmt.checkRelationshipIntegrity(stores);
-    assert.equal(issues.length, 4);
-    assert.equal(issues.filter((i) => i.kind === 'trashed').length, 1);
-    assert.equal(issues.filter((i) => i.kind === 'missing').length, 3);
+    assert.equal(issues.length, 5);
+    assert.equal(issues.filter((i) => !i.sourceDeleted && i.kind === 'trashed').length, 1);
+    assert.equal(issues.filter((i) => !i.sourceDeleted && i.kind === 'missing').length, 3);
+    assert.equal(issues.filter((i) => i.sourceDeleted && i.kind === 'missing').length, 1);
+  });
+});
+
+describe('checkDuplicateArchiveCodes', () => {
+  it('flags duplicate active archiveCodes and ignores trashed duplicates', () => {
+    const stores = makeEmptyStores();
+    stores.ideas.push(
+      { id: 'i-1', archiveCode: 'IDEA-001', deletedAt: null },
+      { id: 'i-2', archiveCode: 'IDEA-001', deletedAt: null },
+      { id: 'i-3', archiveCode: 'IDEA-002', deletedAt: null },
+      { id: 'i-4', archiveCode: 'IDEA-002', deletedAt: '2026-12-31T10:00:00.000Z' },
+    );
+
+    const dups = fmt.checkDuplicateArchiveCodes(stores);
+    assert.equal(dups.length, 1);
+    assert.equal(dups[0].archiveCode, 'IDEA-001');
+    assert.deepEqual(dups[0].ids, ['i-1', 'i-2']);
+  });
+});
+
+describe('computeDatabaseSnapshotDigest', () => {
+  it('is invariant to record order and key order, and changes on edits', async () => {
+    const a = makeEmptyStores();
+    a.ideas.push(
+      { id: 'b', title: 'B' },
+      { id: 'a', title: 'A' },
+    );
+    const b = makeEmptyStores();
+    b.ideas.push(
+      { title: 'A', id: 'a' },
+      { title: 'B', id: 'b' },
+    );
+    assert.equal(
+      await fmt.computeDatabaseSnapshotDigest(a),
+      await fmt.computeDatabaseSnapshotDigest(b),
+    );
+
+    const c = structuredClone(b);
+    c.studioMeta.push({ key: 'primary', updatedAt: '2026-12-31T10:00:00.000Z' });
+    assert.notEqual(
+      await fmt.computeDatabaseSnapshotDigest(a),
+      await fmt.computeDatabaseSnapshotDigest(c),
+    );
   });
 });
 

@@ -38,11 +38,19 @@ export interface TrashItem {
   deletedAt: string;
   revision: number;
   relationshipIssues: RelationshipIssue[];
+  canRestoreIndividually: boolean;
 }
 
 export interface TrashRestoreResult {
   restored: number;
   conflicts: Array<{ entityType: EntityType; id: string; title: string; reason: string }>;
+  blockedByRelationships: Array<{
+    entityType: EntityType;
+    id: string;
+    title: string;
+    issues: RelationshipIssue[];
+    reason: string;
+  }>;
   warnings: RelationshipIssue[];
 }
 
@@ -412,7 +420,7 @@ export async function listTrashedRecords(
       } as Partial<BackupStoresData>;
 
       const issues = checkRelationshipIntegrity(simulatedSingle).filter(
-        (i) => i.sourceStore === entry.storeName && i.sourceId === row.id,
+        (i) => i.sourceStore === entry.storeName && i.sourceId === row.id && !i.sourceDeleted,
       );
 
       items.push({
@@ -425,6 +433,7 @@ export async function listTrashedRecords(
         deletedAt: row.deletedAt,
         revision: row.revision,
         relationshipIssues: issues,
+        canRestoreIndividually: issues.length === 0,
       });
     }
   }
@@ -435,14 +444,22 @@ export async function listTrashedRecords(
 
 /**
  * Restores one or more records from Trash inside a single atomic transaction.
- * Checks schema validity, active archiveCode conflicts, and outgoing references.
+ *
+ * Safeguards:
+ * - Deduplicates target `(entityType, id)` pairs.
+ * - Checks schema validity, URL safety, and active `archiveCode` collisions
+ *   (both against already-active records and within the batch itself).
+ * - Blocks restoration when required outgoing references are missing or still in Trash.
+ * - Evaluates the combined batch with fixed-point pruning so linked or mutually
+ *   referencing trashed records (e.g. Character A ↔ Character B, or Idea → Episode → Script)
+ *   can be restored safely together in a single transaction.
  */
 export async function restoreMultipleFromTrash(
   targets: Array<{ entityType: EntityType; id: string }>,
   options?: { database?: TiaStudioDatabase },
 ): Promise<TrashRestoreResult> {
   if (targets.length === 0) {
-    return { restored: 0, conflicts: [], warnings: [] };
+    return { restored: 0, conflicts: [], blockedByRelationships: [], warnings: [] };
   }
   const database = options?.database ?? db;
 
@@ -461,10 +478,32 @@ export async function restoreMultipleFromTrash(
       }
 
       const conflicts: TrashRestoreResult['conflicts'] = [];
+      const blockedByRelationships: TrashRestoreResult['blockedByRelationships'] = [];
       const warnings: RelationshipIssue[] = [];
-      let restored = 0;
 
-      for (const target of targets) {
+      // Deduplicate targets
+      const uniqueTargets: Array<{ key: string; entityType: EntityType; id: string }> = [];
+      const seenKeys = new Set<string>();
+      for (const t of targets) {
+        const key = `${t.entityType}::${t.id}`;
+        if (!seenKeys.has(key)) {
+          seenKeys.add(key);
+          uniqueTargets.push({ key, entityType: t.entityType, id: t.id });
+        }
+      }
+
+      // Phase 1: Basic validity & active archiveCode collision checks
+      type Candidate = {
+        key: string;
+        entityType: EntityType;
+        id: string;
+        existing: AnyEntityRecord;
+        title: string;
+      };
+      const eligible = new Map<string, Candidate>();
+      const batchCodesByStore = new Map<string, Candidate[]>();
+
+      for (const target of uniqueTargets) {
         const entry = ENTITY_REGISTRY[target.entityType];
         const table = entry.getTable(database);
         const existing = await table.get(target.id);
@@ -488,7 +527,6 @@ export async function restoreMultipleFromTrash(
           continue;
         }
 
-        // Validate schema & URL safety before restoring
         try {
           assertValidAndSafe(target.entityType, { ...existing, deletedAt: null });
         } catch (err) {
@@ -501,7 +539,6 @@ export async function restoreMultipleFromTrash(
           continue;
         }
 
-        // Detect active archiveCode collision
         const activeRows = (storeSnap[entry.storeName] ?? []) as unknown as AnyEntityRecord[];
         const codeCollision = activeRows.find(
           (r) => r.id !== existing.id && r.deletedAt === null && r.archiveCode === existing.archiveCode,
@@ -516,22 +553,89 @@ export async function restoreMultipleFromTrash(
           continue;
         }
 
-        // Check outgoing relationship warnings
-        const candidateSnap = {
-          ...storeSnap,
-          [entry.storeName]: [
-            ...activeRows.filter((r) => r.id !== existing.id),
-            { ...existing, deletedAt: null },
-          ],
-        } as Partial<BackupStoresData>;
-        const relIssues = checkRelationshipIntegrity(candidateSnap).filter(
-          (i) => i.sourceStore === entry.storeName && i.sourceId === existing.id,
-        );
-        warnings.push(...relIssues);
+        const cand: Candidate = {
+          key: target.key,
+          entityType: target.entityType,
+          id: target.id,
+          existing,
+          title: entry.getTitle(existing),
+        };
+        const codeKey = `${entry.storeName}::${existing.archiveCode.trim()}`;
+        const list = batchCodesByStore.get(codeKey) ?? [];
+        list.push(cand);
+        batchCodesByStore.set(codeKey, list);
+        eligible.set(target.key, cand);
+      }
+
+      // Reject duplicate archiveCodes among candidates inside the same batch
+      for (const group of batchCodesByStore.values()) {
+        if (group.length > 1) {
+          for (const cand of group) {
+            eligible.delete(cand.key);
+            conflicts.push({
+              entityType: cand.entityType,
+              id: cand.id,
+              title: cand.title,
+              reason: `Multiple selected Trash records share archive code "${cand.existing.archiveCode}". Restore them separately after resolving the duplicate.`,
+            });
+          }
+        }
+      }
+
+      // Phase 2: Fixed-point relationship validation across the combined candidate batch
+      const buildCandidateSnap = (): Partial<BackupStoresData> => {
+        const snap = {} as Partial<BackupStoresData>;
+        for (const name of ENTITY_STORE_NAMES) {
+          const rows = (storeSnap[name] ?? []) as unknown as AnyEntityRecord[];
+          snap[name] = rows.map((row) => {
+            const matching = Array.from(eligible.values()).some(
+              (c) => ENTITY_REGISTRY[c.entityType].storeName === name && c.id === row.id,
+            );
+            return (matching ? { ...row, deletedAt: null } : row) as unknown as Record<string, unknown>;
+          });
+        }
+        return snap;
+      };
+
+      let pruned = true;
+      while (pruned && eligible.size > 0) {
+        pruned = false;
+        const candidateSnap = buildCandidateSnap();
+        const allIssues = checkRelationshipIntegrity(candidateSnap).filter((i) => !i.sourceDeleted);
+
+        for (const cand of Array.from(eligible.values())) {
+          const entry = ENTITY_REGISTRY[cand.entityType];
+          const myIssues = allIssues.filter(
+            (i) => i.sourceStore === entry.storeName && i.sourceId === cand.id,
+          );
+          if (myIssues.length > 0) {
+            eligible.delete(cand.key);
+            pruned = true;
+            const hasMissing = myIssues.some((i) => i.kind === 'missing');
+            const reason = hasMissing
+              ? `Restore blocked — missing required reference: ${myIssues[0].message}`
+              : `Restore blocked — referenced record is still in Trash: ${myIssues[0].message} Select and restore linked records together.`;
+            blockedByRelationships.push({
+              entityType: cand.entityType,
+              id: cand.id,
+              title: cand.title,
+              issues: myIssues,
+              reason,
+            });
+          }
+        }
+      }
+
+      // Phase 3: Commit all validated eligible records atomically
+      let restored = 0;
+      for (const cand of eligible.values()) {
+        const entry = ENTITY_REGISTRY[cand.entityType];
+        const table = entry.getTable(database);
+        const existing = cand.existing;
 
         await database.revisions.put({
           id: makeId('rev'),
-          entityType: target.entityType,
+          entityType: cand.entityType,
           entityId: existing.id,
           revision: existing.revision,
           snapshotJson: JSON.stringify(existing),
@@ -546,11 +650,10 @@ export async function restoreMultipleFromTrash(
           revision: existing.revision + 1,
         };
         await table.put(nextRecord);
-        storeSnap[entry.storeName] = candidateSnap[entry.storeName];
 
         await database.activity.put({
           id: makeId('act'),
-          entityType: target.entityType,
+          entityType: cand.entityType,
           entityId: nextRecord.id,
           archiveCode: nextRecord.archiveCode,
           action: 'restored',
@@ -561,7 +664,7 @@ export async function restoreMultipleFromTrash(
         restored += 1;
       }
 
-      return { restored, conflicts, warnings };
+      return { restored, conflicts, blockedByRelationships, warnings };
     });
   });
 }

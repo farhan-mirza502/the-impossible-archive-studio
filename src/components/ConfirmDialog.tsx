@@ -14,6 +14,7 @@ interface ConfirmDialogProps {
   requireCheckboxLabel?: string;
   requireTypedPhrase?: string;
   busy?: boolean;
+  confirmDisabled?: boolean;
   details?: ReactNode;
   onConfirm: () => void;
   onCancel: () => void;
@@ -29,6 +30,7 @@ export function ConfirmDialog({
   requireCheckboxLabel,
   requireTypedPhrase,
   busy = false,
+  confirmDisabled = false,
   details,
   onConfirm,
   onCancel,
@@ -98,7 +100,7 @@ export function ConfirmDialog({
   const checkboxSatisfied = !requireCheckboxLabel || checked;
   const phraseSatisfied =
     !requireTypedPhrase || typed.trim().toUpperCase() === requireTypedPhrase.toUpperCase();
-  const canConfirm = !busy && checkboxSatisfied && phraseSatisfied;
+  const canConfirm = !busy && !confirmDisabled && checkboxSatisfied && phraseSatisfied;
 
   return (
     <>

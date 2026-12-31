@@ -221,9 +221,9 @@ export function CommandCenterPage() {
                       </span>
                     </div>
                     <div className="kv-row">
-                      <span className="kv-row__key">Last JSON Backup</span>
+                      <span className="kv-row__key">Last Backup Download Initiated</span>
                       <span className="kv-row__val">
-                        {overview.data.health.meta?.lastBackupAt ?? 'None — no backup exists'}
+                        {overview.data.health.meta?.lastBackupAt ?? 'None — no download initiated'}
                       </span>
                     </div>
                     <div className="kv-row">
@@ -238,8 +238,8 @@ export function CommandCenterPage() {
                       <span className="entry-row__title">Local-only · not cloud-synchronised</span>
                       <p className="body-muted">
                         {overview.data.health.meta?.lastBackupAt
-                          ? 'Data stays on this browser only and is not synced to any cloud account.'
-                          : 'No backup exists yet. Export a JSON backup from Data & Backups and store it safely in Google Drive.'}
+                          ? 'Data stays on this browser only and is not synced to any cloud account. Confirm your downloaded JSON copy is saved in Google Drive.'
+                          : 'No backup download has been initiated yet. Export a JSON backup from Data & Backups and copy it safely to Google Drive.'}
                       </p>
                     </div>
                   </div>

@@ -17,12 +17,14 @@ import { DRIVE_STANDARD_FOLDERS } from '@/integrations/drive';
 import {
   executeBackupImport,
   exportBackupEnvelope,
+  recordBackupDownloadInitiated,
   STORE_DISPLAY_LABELS,
   triggerJsonDownload,
   validateAndPreviewBackup,
   type BackupImportPreview,
   type BackupImportResult,
   type ImportMode,
+  type RollbackPreparation,
 } from '@/storage/backupService';
 import { ALL_STORE_NAMES } from '@/storage/entityRegistry';
 import {
@@ -53,13 +55,13 @@ const IMPORT_MODES: Array<{
     id: 'replace_all',
     title: 'Replace All Data (Destructive)',
     description:
-      'Automatically downloads a pre-operation rollback backup, preserves all local revision history, and replaces entity stores with the backup.',
+      'Requires initiating a rollback backup download and separately acknowledging you verified it saved before replacing entity stores. Local revision history is preserved.',
     destructive: true,
   },
 ];
 
 function formatDateTime(iso: string | null): string {
-  if (!iso) return 'None — no backup exists';
+  if (!iso) return 'None — no download initiated';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return iso;
   return d.toLocaleString(undefined, {
@@ -90,6 +92,17 @@ export function SystemPage() {
   const [importBusy, setImportBusy] = useState(false);
   const [importError, setImportError] = useState<string | null>(null);
   const [importResult, setImportResult] = useState<BackupImportResult | null>(null);
+
+  // Separate two-step safeguard state for destructive replace_all
+  const [rollbackPrepared, setRollbackPrepared] = useState<RollbackPreparation | null>(null);
+  const [rollbackDialogError, setRollbackDialogError] = useState<string | null>(null);
+  const [replaceEntityAck, setReplaceEntityAck] = useState(false);
+
+  const resetReplaceSafeguards = () => {
+    setRollbackPrepared(null);
+    setRollbackDialogError(null);
+    setReplaceEntityAck(false);
+  };
 
   const handlePersist = async () => {
     setPersistBusy(true);
@@ -122,9 +135,18 @@ export function SystemPage() {
       const exported = await exportBackupEnvelope(undefined, {
         onProgress: setExportProgress,
       });
-      triggerJsonDownload(exported.json, exported.fileName);
+
+      setExportProgress('Handing backup file to your browser…');
+      const handoff = triggerJsonDownload(exported.json, exported.fileName);
+
+      // Record download initiation ONLY after browser download handoff succeeded
+      await recordBackupDownloadInitiated({
+        initiatedAt: handoff.initiatedAt,
+        totalRecords: exported.envelope.totalRecords,
+      });
+
       setExportSuccess(
-        `Exported ${exported.fileName} (${exported.envelope.totalRecords} ${exported.envelope.totalRecords === 1 ? 'record' : 'records'}, ${formatBytes(exported.byteLength)}, SHA-256 verified). Move it into Google Drive under /THE_IMPOSSIBLE_ARCHIVE/00_BACKUPS/.`,
+        `Download handed off to your browser for ${handoff.fileName} (${exported.envelope.totalRecords} ${exported.envelope.totalRecords === 1 ? 'record' : 'records'}, ${formatBytes(handoff.byteLength)}, SHA-256 verified). This app cannot confirm the file finished saving — check your Downloads folder and copy it to Google Drive under /THE_IMPOSSIBLE_ARCHIVE/00_BACKUPS/.`,
       );
       setExportProgress(null);
       overview.retry();
@@ -145,6 +167,7 @@ export function SystemPage() {
     setImportResult(null);
     setImportError(null);
     setImportMode('merge_preserve');
+    resetReplaceSafeguards();
 
     try {
       const text = await file.text();
@@ -166,32 +189,76 @@ export function SystemPage() {
     setPreview(null);
     setImportError(null);
     setImportMode('merge_preserve');
+    resetReplaceSafeguards();
+  };
+
+  const handleInitiateRollbackDownload = async () => {
+    if (!preview || importBusy) return;
+    setImportBusy(true);
+    setRollbackDialogError(null);
+    setImportError(null);
+
+    try {
+      const rollback = await exportBackupEnvelope();
+      const rollbackName = rollback.fileName.replace(
+        'TIA-Studio-Backup-',
+        'TIA-Studio-PreReplace-Rollback-',
+      );
+      const handoff = triggerJsonDownload(rollback.json, rollbackName);
+
+      // Keep DB untouched during rollback preparation so preview.databaseSnapshotDigest stays valid
+      setRollbackPrepared({
+        fileName: handoff.fileName,
+        byteLength: handoff.byteLength,
+        exportedAt: rollback.envelope.exportedAt,
+        digest: rollback.envelope.integrity.digest,
+        databaseSnapshotDigest: rollback.databaseSnapshotDigest,
+        totalRecords: rollback.envelope.totalRecords,
+        downloadInitiatedAt: handoff.initiatedAt,
+      });
+      setReplaceEntityAck(false);
+    } catch (err) {
+      setRollbackPrepared(null);
+      setRollbackDialogError(
+        err instanceof Error
+          ? `${err.message} Full replacement remains blocked.`
+          : 'Rollback backup download handoff failed. Full replacement remains blocked.',
+      );
+    } finally {
+      setImportBusy(false);
+    }
   };
 
   const handleConfirmImport = async () => {
     if (!preview || !preview.canImport || importBusy) return;
+    if ((preview.blockedByMode[importMode] ?? []).length > 0) return;
+
+    if (importMode === 'replace_all') {
+      if (!rollbackPrepared) {
+        await handleInitiateRollbackDownload();
+        return;
+      }
+      if (!replaceEntityAck) {
+        setRollbackDialogError('Confirm both acknowledgement boxes before executing replacement.');
+        return;
+      }
+    }
+
     setImportBusy(true);
     setImportError(null);
+    setRollbackDialogError(null);
 
     try {
-      if (importMode === 'replace_all') {
-        const rollback = await exportBackupEnvelope(undefined, {
-          updateMeta: false,
-        });
-        const rollbackName = rollback.fileName.replace(
-          'TIA-Studio-Backup-',
-          'TIA-Studio-PreReplace-Rollback-',
-        );
-        triggerJsonDownload(rollback.json, rollbackName);
-      }
-
       const result = await executeBackupImport(preview, importMode, {
         confirmed: true,
         destructiveConfirmed: importMode === 'replace_all',
+        rollbackPrepared: importMode === 'replace_all' ? rollbackPrepared : null,
+        rollbackSavedAcknowledged: importMode === 'replace_all',
       });
       setImportResult(result);
       setPreview(null);
       setConfirmOpen(false);
+      resetReplaceSafeguards();
       overview.retry();
     } catch (err) {
       setImportError(
@@ -200,10 +267,14 @@ export function SystemPage() {
           : 'Import failed. No partial changes were committed.',
       );
       setConfirmOpen(false);
+      resetReplaceSafeguards();
     } finally {
       setImportBusy(false);
     }
   };
+
+  const selectedModeBlockers = preview ? (preview.blockedByMode[importMode] ?? []) : [];
+  const selectedModeAllowed = !!preview && preview.canImport && selectedModeBlockers.length === 0;
 
   const totalEntityRecords = overview.data
     ? overview.data.counts.ideas +
@@ -356,7 +427,7 @@ export function SystemPage() {
             ) : null}
 
             <div className="kv-row">
-              <span className="kv-row__key">Last Successful Backup</span>
+              <span className="kv-row__key">Last Backup Download Initiated</span>
               <span className="kv-row__val">{formatDateTime(lastBackupAt)}</span>
             </div>
 
@@ -569,6 +640,19 @@ export function SystemPage() {
                   </div>
                 ) : null}
 
+                {preview.duplicateArchiveCodes.length > 0 ? (
+                  <div className="stack-sm">
+                    <span className="meta-label" style={{ color: '#b36b5e' }}>
+                      Duplicate Archive Codes ({preview.duplicateArchiveCodes.length})
+                    </span>
+                    <ul className="issue-list issue-list--error">
+                      {preview.duplicateArchiveCodes.slice(0, 6).map((dup, idx) => (
+                        <li key={idx}>{dup.message}</li>
+                      ))}
+                    </ul>
+                  </div>
+                ) : null}
+
                 {preview.warnings.length > 0 ? (
                   <div className="stack-sm">
                     <span className="meta-label">Warnings ({preview.warnings.length})</span>
@@ -580,42 +664,90 @@ export function SystemPage() {
                   </div>
                 ) : null}
 
-                {preview.relationshipIssues.length > 0 ? (
-                  <div className="stack-sm">
-                    <span className="meta-label">
-                      Relationship Issues (showing up to 6 of {preview.relationshipIssues.length})
-                    </span>
-                    <ul className="issue-list issue-list--warn">
-                      {preview.relationshipIssues.slice(0, 6).map((issue, idx) => (
-                        <li key={idx}>{issue.message}</li>
-                      ))}
-                    </ul>
-                  </div>
-                ) : null}
+                {preview.relationshipIssues.length > 0 ? (() => {
+                  const blockingRel = preview.relationshipIssues.filter((i) => !i.sourceDeleted);
+                  const trashedRel = preview.relationshipIssues.filter((i) => i.sourceDeleted);
+                  return (
+                    <>
+                      {blockingRel.length > 0 ? (
+                        <div className="stack-sm">
+                          <span className="meta-label" style={{ color: '#b36b5e' }}>
+                            Blocking Relationship Errors (showing up to 6 of {blockingRel.length})
+                          </span>
+                          <ul className="issue-list issue-list--error">
+                            {blockingRel.slice(0, 6).map((issue, idx) => (
+                              <li key={idx}>{issue.message}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                      {trashedRel.length > 0 ? (
+                        <div className="stack-sm">
+                          <span className="meta-label">
+                            Trashed Record Reference Notes (showing up to 4 of {trashedRel.length})
+                          </span>
+                          <ul className="issue-list issue-list--warn">
+                            {trashedRel.slice(0, 4).map((issue, idx) => (
+                              <li key={idx}>{issue.message}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : null}
+                    </>
+                  );
+                })() : null}
 
                 {preview.canImport ? (
                   <div className="stack-sm">
                     <span className="meta-label">Import Mode</span>
                     <div className="mode-list" role="radiogroup" aria-label="Import mode">
-                      {IMPORT_MODES.map((mode) => (
-                        <label
-                          key={mode.id}
-                          className={`radio-card${importMode === mode.id ? ' radio-card--active' : ''}${mode.destructive ? ' radio-card--danger' : ''}`}
-                        >
-                          <input
-                            type="radio"
-                            name="import-mode"
-                            value={mode.id}
-                            checked={importMode === mode.id}
-                            onChange={() => setImportMode(mode.id)}
-                          />
-                          <span className="entry-row__body">
-                            <span className="entry-row__title">{mode.title}</span>
-                            <span className="entry-row__sub">{mode.description}</span>
-                          </span>
-                        </label>
-                      ))}
+                      {IMPORT_MODES.map((mode) => {
+                        const modeBlockers = preview.blockedByMode[mode.id] ?? [];
+                        const isBlocked = modeBlockers.length > 0;
+                        return (
+                          <label
+                            key={mode.id}
+                            className={`radio-card${importMode === mode.id ? ' radio-card--active' : ''}${mode.destructive ? ' radio-card--danger' : ''}`}
+                            style={isBlocked ? { opacity: 0.72 } : undefined}
+                          >
+                            <input
+                              type="radio"
+                              name="import-mode"
+                              value={mode.id}
+                              checked={importMode === mode.id}
+                              onChange={() => {
+                                setImportMode(mode.id);
+                                resetReplaceSafeguards();
+                              }}
+                            />
+                            <span className="entry-row__body">
+                              <span className="entry-row__title">
+                                {mode.title}
+                                {isBlocked ? ' — Blocked' : ''}
+                              </span>
+                              <span className="entry-row__sub">{mode.description}</span>
+                              {isBlocked ? (
+                                <span
+                                  className="entry-row__sub"
+                                  style={{ color: '#b36b5e', marginTop: '4px', display: 'block' }}
+                                >
+                                  {modeBlockers[0]}
+                                </span>
+                              ) : null}
+                            </span>
+                          </label>
+                        );
+                      })}
                     </div>
+                  </div>
+                ) : null}
+
+                {preview.canImport && selectedModeBlockers.length > 0 ? (
+                  <div className="notice-banner notice-banner--error" role="alert">
+                    <AlertTriangle size={16} className="notice-banner__icon" aria-hidden="true" />
+                    <p className="body-muted" style={{ color: '#E7E0D3' }}>
+                      {selectedModeBlockers[0]}
+                    </p>
                   </div>
                 ) : null}
 
@@ -633,8 +765,11 @@ export function SystemPage() {
                       id="btn-open-import-confirm"
                       type="button"
                       className={`btn ${importMode === 'replace_all' ? 'btn--danger' : 'btn--primary'}`}
-                      onClick={() => setConfirmOpen(true)}
-                      disabled={importBusy}
+                      onClick={() => {
+                        resetReplaceSafeguards();
+                        setConfirmOpen(true);
+                      }}
+                      disabled={importBusy || !selectedModeAllowed}
                     >
                       Continue to confirmation
                     </button>
@@ -775,30 +910,99 @@ export function SystemPage() {
         open={confirmOpen && !!preview}
         title={
           importMode === 'replace_all'
-            ? 'Replace all local entity data?'
+            ? rollbackPrepared
+              ? 'Step 2 of 2: Acknowledge rollback & replace'
+              : 'Step 1 of 2: Download rollback backup first'
             : importMode === 'merge_overwrite'
               ? 'Merge and update conflicting records?'
               : 'Import backup (preserve existing)?'
         }
         description={
           importMode === 'replace_all'
-            ? 'A rollback backup JSON will download automatically before replacing entity stores. Existing revision history will be preserved.'
+            ? rollbackPrepared
+              ? 'Your browser accepted the rollback download handoff, but this app cannot confirm the file finished saving. Verify the file in your Downloads folder before executing full replacement.'
+              : 'Full replacement cannot proceed until you initiate a rollback backup download and separately acknowledge that you verified it saved.'
             : importMode === 'merge_overwrite'
               ? `Will add ${preview?.newRecordsCount ?? 0} new records and update ${preview?.conflictRecordsCount ?? 0} conflicting records (saving pre-import revision snapshots first).`
               : `Will add ${preview?.newRecordsCount ?? 0} new records and skip all ${preview?.identicalRecordsCount ?? 0} identical and ${preview?.conflictRecordsCount ?? 0} conflicting existing records.`
         }
         confirmLabel={
-          importMode === 'replace_all' ? 'Download rollback & replace' : 'Run safe import'
+          importMode === 'replace_all'
+            ? rollbackPrepared
+              ? 'Execute full replacement'
+              : 'Download rollback backup'
+            : 'Run safe import'
         }
         variant={importMode === 'replace_all' ? 'danger' : 'default'}
         requireCheckboxLabel={
-          importMode === 'replace_all'
-            ? 'I understand this replaces my current active entity records with the selected backup.'
+          importMode === 'replace_all' && rollbackPrepared
+            ? 'I verified the rollback backup file saved on my device (and will keep a copy outside this browser).'
             : undefined
         }
-        requireTypedPhrase={importMode === 'replace_all' ? 'REPLACE' : undefined}
+        requireTypedPhrase={
+          importMode === 'replace_all' && rollbackPrepared ? 'REPLACE' : undefined
+        }
+        confirmDisabled={
+          importMode === 'replace_all' && !!rollbackPrepared && !replaceEntityAck
+        }
+        details={
+          importMode === 'replace_all' ? (
+            <div className="stack-sm">
+              {rollbackPrepared ? (
+                <div className="panel panel--compact stack-sm">
+                  <div className="kv-row">
+                    <span className="kv-row__key">Rollback File</span>
+                    <span className="kv-row__val break-anywhere">
+                      {rollbackPrepared.fileName}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-row__key">Size / Records</span>
+                    <span className="kv-row__val">
+                      {formatBytes(rollbackPrepared.byteLength)} · {rollbackPrepared.totalRecords}
+                    </span>
+                  </div>
+                  <div className="kv-row">
+                    <span className="kv-row__key">SHA-256 Prefix</span>
+                    <span className="kv-row__val font-mono">
+                      {rollbackPrepared.digest.slice(0, 16)}…
+                    </span>
+                  </div>
+                </div>
+              ) : null}
+
+              {rollbackPrepared ? (
+                <label className="checkbox-row">
+                  <input
+                    id="chk-replace-entity-ack"
+                    type="checkbox"
+                    checked={replaceEntityAck}
+                    onChange={(e) => setReplaceEntityAck(e.target.checked)}
+                    disabled={importBusy}
+                  />
+                  <span>
+                    I understand this replaces my current active entity records while preserving
+                    existing revision history.
+                  </span>
+                </label>
+              ) : null}
+
+              {rollbackDialogError ? (
+                <div className="notice-banner notice-banner--error" role="alert">
+                  <AlertTriangle size={16} className="notice-banner__icon" aria-hidden="true" />
+                  <p className="body-muted" style={{ color: '#E7E0D3' }}>
+                    {rollbackDialogError}
+                  </p>
+                </div>
+              ) : null}
+            </div>
+          ) : undefined
+        }
         busy={importBusy}
-        onCancel={() => setConfirmOpen(false)}
+        onCancel={() => {
+          setConfirmOpen(false);
+          resetReplaceSafeguards();
+        }}
         onConfirm={handleConfirmImport}
       />
     </div>

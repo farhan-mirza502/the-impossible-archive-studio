@@ -2,6 +2,8 @@ import { ARCHIVE_SCHEMA_VERSION } from '@/domain/schemas';
 import {
   ALL_STORE_NAMES,
   ENTITY_REGISTRY,
+  ENTITY_STORE_NAMES,
+  getStorePrimaryKey,
   type AllStoreName,
   type AnyEntityRecord,
   type EntityStoreName,
@@ -49,10 +51,18 @@ export interface RelationshipIssue {
   sourceStore: EntityStoreName;
   sourceId: string;
   sourceArchiveCode: string;
+  sourceDeleted: boolean;
   field: string;
   targetStore: EntityStoreName;
   targetId: string;
   kind: 'missing' | 'trashed';
+  message: string;
+}
+
+export interface DuplicateArchiveCodeIssue {
+  store: EntityStoreName;
+  archiveCode: string;
+  ids: string[];
   message: string;
 }
 
@@ -330,17 +340,21 @@ export function checkRelationshipIntegrity(
         sourceStore,
         sourceId,
         sourceArchiveCode,
+        sourceDeleted,
         field,
         targetStore,
         targetId,
         kind: 'missing',
-        message: `${sourceArchiveCode || sourceId} references missing ${targetStore} ID "${targetId}" (${field}).`,
+        message: sourceDeleted
+          ? `Trashed ${sourceArchiveCode || sourceId} references missing ${targetStore} ID "${targetId}" (${field}).`
+          : `${sourceArchiveCode || sourceId} references missing ${targetStore} ID "${targetId}" (${field}).`,
       });
     } else if (!sourceDeleted && target.deletedAt !== null) {
       issues.push({
         sourceStore,
         sourceId,
         sourceArchiveCode,
+        sourceDeleted,
         field,
         targetStore,
         targetId,
@@ -401,6 +415,62 @@ export function checkRelationshipIntegrity(
   }
 
   return issues;
+}
+
+/**
+ * Detects duplicate `archiveCode` values among active (non-trashed) records
+ * within each entity store.
+ */
+export function checkDuplicateArchiveCodes(
+  stores: Partial<BackupStoresData>,
+): DuplicateArchiveCodeIssue[] {
+  const issues: DuplicateArchiveCodeIssue[] = [];
+
+  for (const storeName of ENTITY_STORE_NAMES) {
+    const byCode = new Map<string, string[]>();
+    for (const raw of stores[storeName] ?? []) {
+      if (typeof raw.deletedAt === 'string') continue;
+      const code = typeof raw.archiveCode === 'string' ? raw.archiveCode.trim() : '';
+      const id = typeof raw.id === 'string' ? raw.id : 'unknown';
+      if (!code) continue;
+      const list = byCode.get(code) ?? [];
+      list.push(id);
+      byCode.set(code, list);
+    }
+
+    for (const [archiveCode, ids] of byCode.entries()) {
+      if (ids.length > 1) {
+        issues.push({
+          store: storeName,
+          archiveCode,
+          ids: [...ids].sort(),
+          message: `Duplicate active archive code "${archiveCode}" in ${storeName} (IDs: ${ids.join(', ')}).`,
+        });
+      }
+    }
+  }
+
+  return issues;
+}
+
+/**
+ * Computes a deterministic SHA-256 fingerprint across all 12 stores, sorting
+ * each store's records by primary key so iteration order never causes false drift.
+ */
+export async function computeDatabaseSnapshotDigest(
+  stores: BackupStoresData,
+): Promise<string> {
+  const normalized = {} as BackupStoresData;
+  for (const storeName of ALL_STORE_NAMES) {
+    const copy = [...(stores[storeName] ?? [])];
+    copy.sort((a, b) => {
+      const ka = getStorePrimaryKey(storeName, a);
+      const kb = getStorePrimaryKey(storeName, b);
+      return ka < kb ? -1 : ka > kb ? 1 : 0;
+    });
+    normalized[storeName] = copy;
+  }
+  return sha256Hex(canonicalizeJson(normalized));
 }
 
 /**

@@ -10,7 +10,9 @@ import {
   MAX_TOTAL_RECORDS,
   buildBackupFilename,
   canonicalizeJson,
+  checkDuplicateArchiveCodes,
   checkRelationshipIntegrity,
+  computeDatabaseSnapshotDigest,
   createBackupEnvelope,
   hasDangerousKey,
   validateRecordSafety,
@@ -18,6 +20,7 @@ import {
   type BackupEnvelope,
   type BackupStoreCounts,
   type BackupStoresData,
+  type DuplicateArchiveCodeIssue,
   type RelationshipIssue,
 } from './backupFormat';
 import { db, type TiaStudioDatabase } from './database';
@@ -50,8 +53,20 @@ export interface ConflictDetail {
   kind: 'conflict' | 'identical';
 }
 
+export interface RollbackPreparation {
+  fileName: string;
+  byteLength: number;
+  exportedAt: string;
+  digest: string;
+  databaseSnapshotDigest: string;
+  totalRecords: number;
+  downloadInitiatedAt: string;
+}
+
 export interface BackupImportPreview {
   canImport: boolean;
+  blockedByMode: Record<ImportMode, string[]>;
+  databaseSnapshotDigest: string | null;
   fileName: string;
   fileBytes: number;
   envelope: BackupEnvelope | null;
@@ -66,6 +81,7 @@ export interface BackupImportPreview {
   fatalErrors: string[];
   warnings: string[];
   relationshipIssues: RelationshipIssue[];
+  duplicateArchiveCodes: DuplicateArchiveCodeIssue[];
   conflicts: ConflictDetail[];
   newRecordsCount: number;
   identicalRecordsCount: number;
@@ -92,7 +108,17 @@ export interface ExportBackupResult {
   json: string;
   fileName: string;
   byteLength: number;
+  databaseSnapshotDigest: string;
 }
+
+export interface DownloadHandoffResult {
+  handedOff: true;
+  fileName: string;
+  byteLength: number;
+  initiatedAt: string;
+}
+
+const SHA256_HEX_RE = /^[a-f0-9]{64}$/;
 
 function makeId(prefix: string): string {
   if (typeof globalThis.crypto?.randomUUID === 'function') {
@@ -117,15 +143,64 @@ function emptyStoreCounts(): BackupStoreCounts {
   return Object.fromEntries(ALL_STORE_NAMES.map((s) => [s, 0])) as BackupStoreCounts;
 }
 
+function emptyBlockedByMode(): Record<ImportMode, string[]> {
+  return {
+    merge_preserve: [],
+    merge_overwrite: [],
+    replace_all: [],
+  };
+}
+
+/**
+ * Pure simulation of the entity-store state that an import mode would produce.
+ * Used both during zero-write preview and inside the transactional commit gate.
+ */
+function simulateCandidateEntityStores(
+  existingStores: BackupStoresData,
+  incomingStores: BackupStoresData,
+  mode: ImportMode,
+): Partial<BackupStoresData> {
+  const result = {} as Partial<BackupStoresData>;
+
+  for (const storeName of ENTITY_STORE_NAMES) {
+    const incomingRows = incomingStores[storeName] ?? [];
+    if (mode === 'replace_all') {
+      result[storeName] = [...incomingRows];
+      continue;
+    }
+
+    const existingRows = existingStores[storeName] ?? [];
+    const byId = new Map<string, Record<string, unknown>>();
+    for (const row of existingRows) {
+      byId.set(String(row.id), row);
+    }
+
+    for (const incoming of incomingRows) {
+      const id = String(incoming.id);
+      if (!byId.has(id)) {
+        byId.set(id, incoming);
+      } else if (mode === 'merge_overwrite') {
+        byId.set(id, incoming);
+      }
+    }
+
+    result[storeName] = Array.from(byId.values());
+  }
+
+  return result;
+}
+
 /**
  * Reads all 12 stores in a single consistent read-only Dexie transaction and
  * builds a canonical, SHA-256 integrity-verified backup envelope.
+ *
+ * Strictly read-only: NEVER mutates `studioMeta`. Call
+ * `recordBackupDownloadInitiated()` only after browser download handoff succeeds.
  */
 export async function exportBackupEnvelope(
   database: TiaStudioDatabase = db,
   options?: {
     exportedAt?: string;
-    updateMeta?: boolean;
     onProgress?: (message: string) => void;
   },
 ): Promise<ExportBackupResult> {
@@ -144,46 +219,112 @@ export async function exportBackupEnvelope(
     const envelope = await createBackupEnvelope(stores, {
       exportedAt: options?.exportedAt,
     });
+    const databaseSnapshotDigest = await computeDatabaseSnapshotDigest(stores);
 
     const json = JSON.stringify(envelope, null, 2);
     const byteLength = new TextEncoder().encode(json).byteLength;
     const fileName = buildBackupFilename(envelope.exportedAt);
 
-    if (options?.updateMeta !== false) {
-      options?.onProgress?.('Recording backup metadata…');
-      await database.transaction('rw', database.studioMeta, async () => {
-        const existing = (await database.studioMeta.get('primary')) as StudioMetaRecord | undefined;
-        const nextMeta: StudioMetaRecord = {
-          key: 'primary',
-          schemaVersion: existing?.schemaVersion ?? ARCHIVE_SCHEMA_VERSION,
-          lastBackupAt: envelope.exportedAt,
-          lastBackupRecordCount: envelope.totalRecords,
-          driveRootFolder: existing?.driveRootFolder ?? '/THE_IMPOSSIBLE_ARCHIVE',
-          updatedAt: envelope.exportedAt,
-        };
-        await database.studioMeta.put(nextMeta);
-      });
-    }
+    options?.onProgress?.('Backup ready for download handoff.');
+    return { envelope, json, fileName, byteLength, databaseSnapshotDigest };
+  });
+}
 
-    options?.onProgress?.('Backup ready for download.');
-    return { envelope, json, fileName, byteLength };
+/**
+ * Records that a browser download handoff was initiated for a generated backup.
+ * Does NOT assert that the file finished saving to disk or reached Google Drive.
+ */
+export async function recordBackupDownloadInitiated(
+  info: {
+    initiatedAt: string;
+    totalRecords: number;
+  },
+  database: TiaStudioDatabase = db,
+): Promise<void> {
+  if (!Number.isFinite(Date.parse(info.initiatedAt))) {
+    throw new Error('Invalid backup download initiation timestamp.');
+  }
+  if (!Number.isInteger(info.totalRecords) || info.totalRecords < 0) {
+    throw new Error('Invalid backup record count.');
+  }
+
+  return withStorageLock('record backup download status', async () => {
+    await database.transaction('rw', database.studioMeta, async () => {
+      const existing = (await database.studioMeta.get('primary')) as StudioMetaRecord | undefined;
+      const nextMeta: StudioMetaRecord = {
+        key: 'primary',
+        schemaVersion: existing?.schemaVersion ?? ARCHIVE_SCHEMA_VERSION,
+        lastBackupAt: info.initiatedAt,
+        lastBackupRecordCount: info.totalRecords,
+        driveRootFolder: existing?.driveRootFolder ?? '/THE_IMPOSSIBLE_ARCHIVE',
+        updatedAt: info.initiatedAt,
+      };
+      await database.studioMeta.put(nextMeta);
+    });
   });
 }
 
 /**
  * Triggers a browser file download without sending any data over the network.
+ * Throws if browser download APIs are unavailable or handoff fails.
  */
-export function triggerJsonDownload(json: string, fileName: string): void {
+export function triggerJsonDownload(json: string, fileName: string): DownloadHandoffResult {
+  if (
+    typeof Blob !== 'function' ||
+    typeof URL === 'undefined' ||
+    typeof URL.createObjectURL !== 'function' ||
+    typeof URL.revokeObjectURL !== 'function' ||
+    typeof document === 'undefined' ||
+    typeof document.createElement !== 'function' ||
+    !document.body
+  ) {
+    throw new Error('Browser download APIs are unavailable in this environment.');
+  }
+
   const blob = new Blob([json], { type: 'application/json;charset=utf-8' });
+  const byteLength = blob.size;
   const url = URL.createObjectURL(blob);
-  const anchor = document.createElement('a');
-  anchor.href = url;
-  anchor.download = fileName;
-  anchor.style.display = 'none';
-  document.body.appendChild(anchor);
-  anchor.click();
-  anchor.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  let anchor: HTMLAnchorElement | null = null;
+  let scheduledRevoke = false;
+
+  try {
+    anchor = document.createElement('a');
+    anchor.href = url;
+    anchor.download = fileName;
+    anchor.style.display = 'none';
+    document.body.appendChild(anchor);
+    anchor.click();
+    scheduledRevoke = true;
+    const revokeTimer = globalThis.setTimeout ?? setTimeout;
+    revokeTimer(() => {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore cleanup errors after handoff
+      }
+    }, 1000);
+    return {
+      handedOff: true,
+      fileName,
+      byteLength,
+      initiatedAt: new Date().toISOString(),
+    };
+  } catch (err) {
+    throw new Error(
+      err instanceof Error
+        ? `Backup download handoff failed: ${err.message}`
+        : 'Backup download handoff failed.',
+    );
+  } finally {
+    anchor?.remove();
+    if (!scheduledRevoke) {
+      try {
+        URL.revokeObjectURL(url);
+      } catch {
+        // Ignore cleanup errors
+      }
+    }
+  }
 }
 
 /**
@@ -202,6 +343,12 @@ export async function validateAndPreviewBackup(
 
   const baseFail = (error: string): BackupImportPreview => ({
     canImport: false,
+    blockedByMode: {
+      merge_preserve: [error],
+      merge_overwrite: [error],
+      replace_all: [error],
+    },
+    databaseSnapshotDigest: null,
     fileName,
     fileBytes,
     envelope: null,
@@ -216,6 +363,7 @@ export async function validateAndPreviewBackup(
     fatalErrors: [error],
     warnings: [],
     relationshipIssues: [],
+    duplicateArchiveCodes: [],
     conflicts: [],
     newRecordsCount: 0,
     identicalRecordsCount: 0,
@@ -475,6 +623,7 @@ export async function validateAndPreviewBackup(
   // Check relationship integrity & conflicts against existing local database (read-only)
   let existingStores = {} as BackupStoresData;
   let existingDbTotalRecords = 0;
+  let databaseSnapshotDigest: string | null = null;
 
   if (typeof indexedDB !== 'undefined') {
     existingStores = await database.transaction('r', getAllDexieTables(database), async () => {
@@ -486,22 +635,76 @@ export async function validateAndPreviewBackup(
       }
       return snap;
     });
+    try {
+      databaseSnapshotDigest = await computeDatabaseSnapshotDigest(existingStores);
+    } catch (err) {
+      fatalErrors.push(
+        err instanceof Error ? err.message : 'Unable to compute local database snapshot digest.',
+      );
+    }
   } else {
     warnings.push('IndexedDB is unavailable; local conflict preview could not be computed.');
   }
 
-  const relationshipIssues = checkRelationshipIntegrity(storesTyped);
-  const missingRelCount = relationshipIssues.filter((i) => i.kind === 'missing').length;
-  const trashedRelCount = relationshipIssues.filter((i) => i.kind === 'trashed').length;
-  if (missingRelCount > 0) {
-    warnings.push(
-      `${missingRelCount} unresolved cross-store ${missingRelCount === 1 ? 'reference' : 'references'} point to missing IDs inside the backup.`,
+  const duplicateArchiveCodes = checkDuplicateArchiveCodes(storesTyped);
+  if (duplicateArchiveCodes.length > 0) {
+    fatalErrors.push(
+      `${duplicateArchiveCodes.length} duplicate active archive ${duplicateArchiveCodes.length === 1 ? 'code' : 'codes'} found inside the backup. Resolve duplicate archive codes before importing.`,
     );
   }
-  if (trashedRelCount > 0) {
-    warnings.push(
-      `${trashedRelCount} active ${trashedRelCount === 1 ? 'record references' : 'records reference'} items currently in Trash.`,
+
+  const relationshipIssues = checkRelationshipIntegrity(storesTyped);
+  const activeMissingIssues = relationshipIssues.filter((i) => i.kind === 'missing' && !i.sourceDeleted);
+  const activeTrashedIssues = relationshipIssues.filter((i) => i.kind === 'trashed' && !i.sourceDeleted);
+  const trashedOrphanIssues = relationshipIssues.filter((i) => i.kind === 'missing' && i.sourceDeleted);
+
+  if (activeMissingIssues.length > 0) {
+    fatalErrors.push(
+      `${activeMissingIssues.length} active ${activeMissingIssues.length === 1 ? 'record references a missing ID' : 'records reference missing IDs'} inside the backup. Importing broken references is blocked until fixed or re-exported.`,
     );
+  }
+  if (activeTrashedIssues.length > 0) {
+    fatalErrors.push(
+      `${activeTrashedIssues.length} active ${activeTrashedIssues.length === 1 ? 'record references an item' : 'records reference items'} currently in Trash inside the backup. Restore or remove the trashed reference before importing.`,
+    );
+  }
+  if (trashedOrphanIssues.length > 0) {
+    warnings.push(
+      `${trashedOrphanIssues.length} trashed ${trashedOrphanIssues.length === 1 ? 'record references a' : 'records reference'} missing IDs. Importing keeps them in Trash; restoring them later will remain blocked until resolved.`,
+    );
+  }
+
+  const blockedByMode = emptyBlockedByMode();
+  const baseValid = fatalErrors.length === 0 && integrityValid;
+  if (!baseValid) {
+    const reasons = fatalErrors.length > 0 ? fatalErrors : ['Backup integrity verification failed.'];
+    blockedByMode.merge_preserve.push(...reasons);
+    blockedByMode.merge_overwrite.push(...reasons);
+    blockedByMode.replace_all.push(...reasons);
+  } else if (typeof indexedDB !== 'undefined') {
+    const modes: ImportMode[] = ['merge_preserve', 'merge_overwrite', 'replace_all'];
+    for (const candidateMode of modes) {
+      const candidateStores = simulateCandidateEntityStores(existingStores, storesTyped, candidateMode);
+      const dupIssues = checkDuplicateArchiveCodes(candidateStores);
+      if (dupIssues.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${dupIssues.length} duplicate active archive ${dupIssues.length === 1 ? 'code' : 'codes'} would result in ${candidateMode}: ${dupIssues[0].message}`,
+        );
+      }
+      const postRelIssues = checkRelationshipIntegrity(candidateStores).filter((i) => !i.sourceDeleted);
+      const postMissing = postRelIssues.filter((i) => i.kind === 'missing');
+      const postTrashed = postRelIssues.filter((i) => i.kind === 'trashed');
+      if (postMissing.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${postMissing.length} active ${postMissing.length === 1 ? 'record would reference a missing ID' : 'records would reference missing IDs'} in ${candidateMode}: ${postMissing[0].message}`,
+        );
+      }
+      if (postTrashed.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${postTrashed.length} active ${postTrashed.length === 1 ? 'record would reference a trashed item' : 'records would reference trashed items'} in ${candidateMode}: ${postTrashed[0].message}`,
+        );
+      }
+    }
   }
 
   const conflicts: ConflictDetail[] = [];
@@ -552,6 +755,11 @@ export async function validateAndPreviewBackup(
     );
   }
 
+  const anyModeAllowed =
+    blockedByMode.merge_preserve.length === 0 ||
+    blockedByMode.merge_overwrite.length === 0 ||
+    blockedByMode.replace_all.length === 0;
+
   const validatedEnvelope: BackupEnvelope = {
     ...rawEnvelopeForHash,
     stores: storesTyped,
@@ -560,7 +768,9 @@ export async function validateAndPreviewBackup(
   };
 
   return {
-    canImport: fatalErrors.length === 0 && integrityValid,
+    canImport: baseValid && anyModeAllowed,
+    blockedByMode,
+    databaseSnapshotDigest,
     fileName,
     fileBytes,
     envelope: validatedEnvelope,
@@ -575,6 +785,7 @@ export async function validateAndPreviewBackup(
     fatalErrors,
     warnings,
     relationshipIssues,
+    duplicateArchiveCodes,
     conflicts,
     newRecordsCount,
     identicalRecordsCount,
@@ -588,7 +799,12 @@ export async function validateAndPreviewBackup(
  * transaction spanning all 12 stores.
  *
  * Guarantees:
- * - Never runs if preview.canImport is false or confirmation is missing.
+ * - Never runs if preview.canImport is false, mode is blocked, or confirmation is missing.
+ * - Rejects stale previews if the local database changed after validation.
+ * - For `replace_all`, independently enforces rollback preparation, valid SHA-256 digest,
+ *   matching DB snapshot digest, download handoff timestamp, AND separate user acknowledgement.
+ * - Validates duplicate active `archiveCode`s and active relationships inside the transaction
+ *   for ALL modes before writing.
  * - Never silently overwrites existing records in default `merge_preserve` mode.
  * - Preserves existing local `revisions` history in ALL modes (including `replace_all`).
  * - Any thrown error aborts the entire transaction with zero partial changes.
@@ -599,6 +815,8 @@ export async function executeBackupImport(
   options: {
     confirmed: boolean;
     destructiveConfirmed?: boolean;
+    rollbackPrepared?: RollbackPreparation | null;
+    rollbackSavedAcknowledged?: boolean;
     database?: TiaStudioDatabase;
     /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
     _injectErrorAfterWrites?: number;
@@ -607,11 +825,34 @@ export async function executeBackupImport(
   if (!preview.canImport || !preview.envelope) {
     throw new Error('Cannot import an invalid or unverified backup file.');
   }
+  const modeBlockers = preview.blockedByMode?.[mode] ?? [];
+  if (modeBlockers.length > 0) {
+    throw new Error(`Import blocked for mode "${mode}": ${modeBlockers[0]}`);
+  }
   if (!options.confirmed) {
     throw new Error('Explicit user confirmation is required before importing.');
   }
-  if (mode === 'replace_all' && !options.destructiveConfirmed) {
-    throw new Error('Destructive full replacement requires explicit confirmation.');
+  if (mode === 'replace_all') {
+    if (!options.destructiveConfirmed) {
+      throw new Error('Destructive full replacement requires explicit confirmation.');
+    }
+    const rb = options.rollbackPrepared;
+    if (
+      !rb ||
+      !rb.fileName.trim() ||
+      !SHA256_HEX_RE.test(rb.digest) ||
+      !SHA256_HEX_RE.test(rb.databaseSnapshotDigest) ||
+      !Number.isFinite(Date.parse(rb.downloadInitiatedAt))
+    ) {
+      throw new Error(
+        'Destructive full replacement is blocked until a valid rollback backup download has been initiated.',
+      );
+    }
+    if (!options.rollbackSavedAcknowledged) {
+      throw new Error(
+        'Destructive full replacement is blocked until you acknowledge saving the rollback backup file.',
+      );
+    }
   }
 
   const database = options.database ?? db;
@@ -641,7 +882,53 @@ export async function executeBackupImport(
       'rw',
       getAllDexieTables(database),
       async () => {
-        const existingRevisions = (await database.revisions.toArray()) as Record<string, unknown>[];
+        // Read full live DB snapshot inside the transaction for stale-preview & invariant checks
+        const liveStores = {} as BackupStoresData;
+        for (const storeName of ALL_STORE_NAMES) {
+          liveStores[storeName] = (await database.table(storeName).toArray()) as Record<string, unknown>[];
+        }
+
+        const liveDbDigest = await computeDatabaseSnapshotDigest(liveStores);
+        if (
+          preview.databaseSnapshotDigest !== null &&
+          preview.databaseSnapshotDigest !== liveDbDigest
+        ) {
+          throw new Error(
+            'The local database changed after this backup was previewed. Re-run validation and preview before importing.',
+          );
+        }
+        if (
+          mode === 'replace_all' &&
+          options.rollbackPrepared &&
+          options.rollbackPrepared.databaseSnapshotDigest !== liveDbDigest
+        ) {
+          throw new Error(
+            'The local database changed after the rollback backup was generated. Download a fresh rollback backup before replacing.',
+          );
+        }
+
+        // Enforce duplicate active archiveCode & active relationship invariants on candidate result
+        const candidateEntityStores = simulateCandidateEntityStores(
+          liveStores,
+          envelope.stores,
+          mode,
+        );
+        const dupArchiveIssues = checkDuplicateArchiveCodes(candidateEntityStores);
+        if (dupArchiveIssues.length > 0) {
+          throw new Error(
+            `Import aborted to prevent duplicate archive codes: ${dupArchiveIssues[0].message}`,
+          );
+        }
+        const activeRelIssues = checkRelationshipIntegrity(candidateEntityStores).filter(
+          (i) => !i.sourceDeleted,
+        );
+        if (activeRelIssues.length > 0) {
+          throw new Error(
+            `Import aborted to prevent broken references: ${activeRelIssues[0].message}`,
+          );
+        }
+
+        const existingRevisions = liveStores.revisions;
         revisionsPreserved = existingRevisions.length;
 
         const addPreChangeSnapshot = async (

@@ -69,19 +69,17 @@ export function TrashPage() {
   };
 
   const handleRestoreOne = async (item: TrashItem) => {
-    if (busy) return;
+    if (busy || !item.canRestoreIndividually) return;
     setBusy(true);
     setFeedback(null);
     try {
       const res = await restoreFromTrash(item.entityType, item.id);
       if (res.conflicts.length > 0) {
         setFeedback({ kind: 'error', text: res.conflicts[0].reason });
+      } else if (res.blockedByRelationships.length > 0) {
+        setFeedback({ kind: 'error', text: res.blockedByRelationships[0].reason });
       } else {
-        const warnNote =
-          res.warnings.length > 0
-            ? ` (${res.warnings.length} unresolved ${res.warnings.length === 1 ? 'reference' : 'references'} noted.)`
-            : '';
-        setFeedback({ kind: 'ok', text: `Restored "${item.title}".${warnNote}` });
+        setFeedback({ kind: 'ok', text: `Restored "${item.title}".` });
       }
       await load();
     } catch (err) {
@@ -105,12 +103,20 @@ export function TrashPage() {
       const res = await restoreMultipleFromTrash(targets);
       const parts = [`Restored ${res.restored} ${res.restored === 1 ? 'record' : 'records'}.`];
       if (res.conflicts.length > 0) {
-        parts.push(`${res.conflicts.length} skipped due to conflicts.`);
+        parts.push(
+          `${res.conflicts.length} skipped due to conflicts (${res.conflicts[0].reason})`,
+        );
       }
-      if (res.warnings.length > 0) {
-        parts.push(`${res.warnings.length} unresolved references noted.`);
+      if (res.blockedByRelationships.length > 0) {
+        parts.push(
+          `${res.blockedByRelationships.length} blocked by unresolved references (${res.blockedByRelationships[0].reason})`,
+        );
       }
-      setFeedback({ kind: res.conflicts.length > 0 && res.restored === 0 ? 'error' : 'ok', text: parts.join(' ') });
+      const hasErrors = res.conflicts.length > 0 || res.blockedByRelationships.length > 0;
+      setFeedback({
+        kind: hasErrors && res.restored === 0 ? 'error' : 'ok',
+        text: parts.join(' '),
+      });
       await load();
     } catch (err) {
       setFeedback({
@@ -276,22 +282,34 @@ export function TrashPage() {
                   </label>
 
                   {item.relationshipIssues.length > 0 ? (
-                    <ul className="issue-list issue-list--warn">
-                      {item.relationshipIssues.slice(0, 3).map((issue, idx) => (
-                        <li key={idx}>{issue.message}</li>
-                      ))}
-                    </ul>
+                    <div className="stack-sm">
+                      <span className="meta-label" style={{ color: '#b36b5e' }}>
+                        {item.relationshipIssues.some((i) => i.kind === 'missing')
+                          ? 'Restore blocked — missing reference'
+                          : 'Select linked records to restore together'}
+                      </span>
+                      <ul className="issue-list issue-list--error">
+                        {item.relationshipIssues.slice(0, 3).map((issue, idx) => (
+                          <li key={idx}>{issue.message}</li>
+                        ))}
+                      </ul>
+                    </div>
                   ) : null}
 
                   <div className="card-actions">
                     <button
                       type="button"
                       className="btn btn--secondary btn--sm"
-                      disabled={busy}
+                      disabled={busy || !item.canRestoreIndividually}
                       onClick={() => void handleRestoreOne(item)}
+                      title={
+                        !item.canRestoreIndividually
+                          ? 'Blocked due to missing or trashed referenced records. Select linked items to restore together.'
+                          : undefined
+                      }
                     >
                       <RotateCcw size={14} aria-hidden="true" />
-                      Restore
+                      {item.canRestoreIndividually ? 'Restore' : 'Restore blocked'}
                     </button>
                     <button
                       type="button"

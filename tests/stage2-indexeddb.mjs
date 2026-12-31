@@ -153,9 +153,11 @@ async function main() {
     harnessEntry,
     `
     import { db, TiaStudioDatabase } from '${srcRoot}/storage/database';
-    import { ALL_STORE_NAMES } from '${srcRoot}/storage/entityRegistry';
+    import { ALL_STORE_NAMES, getStorePrimaryKey } from '${srcRoot}/storage/entityRegistry';
     import {
       exportBackupEnvelope,
+      recordBackupDownloadInitiated,
+      triggerJsonDownload,
       validateAndPreviewBackup,
       executeBackupImport,
     } from '${srcRoot}/storage/backupService';
@@ -170,14 +172,18 @@ async function main() {
       permanentlyDeleteRecord,
       emptyTrash,
     } from '${srcRoot}/storage/mutations';
-    import { createBackupEnvelope } from '${srcRoot}/storage/backupFormat';
+    import { canonicalizeJson, createBackupEnvelope } from '${srcRoot}/storage/backupFormat';
     import { StorageBusyError, withStorageLock } from '${srcRoot}/storage/operationLock';
 
     (window as any).__TIA__ = {
       db,
       TiaStudioDatabase,
       ALL_STORE_NAMES,
+      getStorePrimaryKey,
+      canonicalizeJson,
       exportBackupEnvelope,
+      recordBackupDownloadInitiated,
+      triggerJsonDownload,
       validateAndPreviewBackup,
       executeBackupImport,
       saveRecord,
@@ -270,19 +276,70 @@ async function main() {
 
         const now = '2026-12-31T10:00:00.000Z';
 
+        const snapshotAllStores = async () => {
+          const snap = {};
+          for (const storeName of T.ALL_STORE_NAMES) {
+            const rows = await T.db.table(storeName).toArray();
+            rows.sort((a, b) => {
+              const ka = T.getStorePrimaryKey(storeName, a);
+              const kb = T.getStorePrimaryKey(storeName, b);
+              return ka < kb ? -1 : ka > kb ? 1 : 0;
+            });
+            snap[storeName] = rows;
+          }
+          return snap;
+        };
+
+        const makeRollbackPrep = async (fileName = 'TIA-Studio-PreReplace-Rollback-2026-12-31.json') => {
+          const rb = await T.exportBackupEnvelope(T.db, { exportedAt: '2026-12-31T15:30:00.000Z' });
+          return {
+            fileName,
+            byteLength: rb.byteLength,
+            exportedAt: rb.envelope.exportedAt,
+            digest: rb.envelope.integrity.digest,
+            databaseSnapshotDigest: rb.databaseSnapshotDigest,
+            totalRecords: rb.envelope.totalRecords,
+            downloadInitiatedAt: '2026-12-31T15:30:05.000Z',
+          };
+        };
+
         // Reset clean DB
         await T.db.delete();
         await T.db.open();
 
-        // 1. Empty database export + integrity validation
+        // 1. Read-only empty export + download handoff separation + interrupted download handling
         const emptyExp = await T.exportBackupEnvelope(T.db, { exportedAt: now });
-        const metaAfterEmptyExp = await T.db.studioMeta.get('primary');
-        check('Empty DB export has valid SHA-256 and 12 stores',
+        const metaAfterReadOnlyExport = await T.db.studioMeta.get('primary');
+        check('exportBackupEnvelope is strictly read-only (does NOT write lastBackupAt)',
           emptyExp.envelope.totalRecords === 0 &&
           emptyExp.envelope.integrity.algorithm === 'SHA-256' &&
           Object.keys(emptyExp.envelope.stores).length === 12 &&
-          metaAfterEmptyExp?.lastBackupAt === now
+          /^[a-f0-9]{64}$/.test(emptyExp.databaseSnapshotDigest) &&
+          metaAfterReadOnlyExport === undefined
         );
+
+        // Simulate interrupted/failing browser download handoff
+        const origCreateObjectURL = URL.createObjectURL;
+        let downloadFailedAsExpected = false;
+        try {
+          URL.createObjectURL = () => { throw new Error('Simulated download handoff interruption'); };
+          T.triggerJsonDownload(emptyExp.json, emptyExp.fileName);
+        } catch (err) {
+          downloadFailedAsExpected = String(err?.message || '').includes('interruption');
+        } finally {
+          URL.createObjectURL = origCreateObjectURL;
+        }
+        check('Interrupted download handoff throws cleanly and leaves studioMeta unset',
+          downloadFailedAsExpected && (await T.db.studioMeta.get('primary')) === undefined
+        );
+
+        // Record download initiation only after successful handoff
+        await T.recordBackupDownloadInitiated({ initiatedAt: now, totalRecords: 0 }, T.db);
+        const metaAfterRecord = await T.db.studioMeta.get('primary');
+        check('recordBackupDownloadInitiated updates studioMeta accurately',
+          metaAfterRecord?.lastBackupAt === now && metaAfterRecord?.lastBackupRecordCount === 0
+        );
+
         const emptyPreview = await T.validateAndPreviewBackup(emptyExp.json, emptyExp.fileName, T.db);
         check('Empty DB export validates cleanly', emptyPreview.canImport && emptyPreview.integrityValid);
 
@@ -320,7 +377,6 @@ async function main() {
         const revsAfterRestore = await T.listRevisions({ entityType: 'idea', entityId: 'idea-1' });
         check('Revision history contains original + pre-restore snapshot', revsAfterRestore.length === 2);
 
-        // Incompatible revision refuses safely
         await T.db.revisions.put({
           id: 'rev-corrupt', entityType: 'idea', entityId: 'idea-1', revision: 99,
           snapshotJson: '{"id":"idea-1","title":""}', reason: 'corrupt', createdAt: now,
@@ -331,7 +387,7 @@ async function main() {
         await T.db.revisions.delete('rev-corrupt');
 
         // 4. Populate full interconnected entities across stores
-        const char1 = await T.saveRecord('character', {
+        await T.saveRecord('character', {
           id: 'char-1', archiveCode: 'CHR-001', name: 'Elena', role: 'Archivist',
           description: '', visualRules: '', driveReferenceUrl: 'https://drive.google.com/file/d/ref1/view',
           driveReferenceFileId: 'ref1', relationships: [], approvalStatus: 'approved',
@@ -358,30 +414,43 @@ async function main() {
           createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
         });
 
-        // 5. Complete export -> validate -> restore into FRESH database!
+        // 5. Complete export -> validate -> restore into FRESH database (verify ALL 12 stores!)
         const fullExp = await T.exportBackupEnvelope(T.db, { exportedAt: '2026-12-31T14:00:00.000Z' });
         const origCounts = fullExp.envelope.storeCounts;
 
-        // Wipe DB completely (simulate fresh install on new Android device)
         await T.db.delete();
         await T.db.open();
         const freshPreview = await T.validateAndPreviewBackup(fullExp.json, fullExp.fileName, T.db);
         check('Full backup validates on fresh DB with 0 errors and 0 broken refs',
-          freshPreview.canImport && freshPreview.integrityValid && freshPreview.relationshipIssues.length === 0 && freshPreview.conflictRecordsCount === 0
+          freshPreview.canImport &&
+          freshPreview.integrityValid &&
+          freshPreview.relationshipIssues.length === 0 &&
+          freshPreview.duplicateArchiveCodes.length === 0 &&
+          freshPreview.conflictRecordsCount === 0
         );
         const freshImport = await T.executeBackupImport(freshPreview, 'merge_preserve', { confirmed: true });
         check('Fresh DB import succeeds with exact records restored', freshImport.finalStatus === 'success' && freshImport.added > 0);
 
         for (const name of T.ALL_STORE_NAMES) {
-          if (name === 'activity') continue; // import adds 1 summary activity log
           const actualCount = await T.db.table(name).count();
-          if (name === 'studioMeta') check('studioMeta restored', actualCount === 1);
-          else check('Restored count matches for ' + name, actualCount === origCounts[name], 'got ' + actualCount + ' vs ' + origCounts[name]);
+          if (name === 'studioMeta') {
+            const restoredMeta = await T.db.studioMeta.get('primary');
+            check('Restored count matches for studioMeta', actualCount === 1 && restoredMeta?.lastBackupAt === now);
+          } else if (name === 'activity') {
+            const acts = await T.db.activity.toArray();
+            const hasImportLog = acts.some((a) => a.archiveCode === 'SYS-IMPORT');
+            check('Restored count matches for activity (+1 SYS-IMPORT log)',
+              actualCount === origCounts.activity + 1 && hasImportLog,
+              'got ' + actualCount + ' vs ' + (origCounts.activity + 1)
+            );
+          } else {
+            check('Restored count matches for ' + name, actualCount === origCounts[name], 'got ' + actualCount + ' vs ' + origCounts[name]);
+          }
         }
         const restoredEp = await T.db.episodes.get('ep-1');
         check('Restored relationship intact (ep-1.ideaId === idea-1)', restoredEp?.ideaId === 'idea-1');
 
-        // 6. Invalid backup checks (corrupt JSON, missing store, future schema, tampered hash, oversized, unsafe URL)
+        // 6. Invalid backup & security checks
         const badJson = await T.validateAndPreviewBackup('{not-json', 'bad.json', T.db);
         check('Corrupted JSON blocked', !badJson.canImport && badJson.fatalErrors.length > 0);
 
@@ -411,72 +480,328 @@ async function main() {
         const protoPrev = await T.validateAndPreviewBackup('{"__proto__":{"polluted":true}}', 'proto.json', T.db);
         check('Prototype pollution key blocked', !protoPrev.canImport);
 
-        // 7. Conflicts, merge_preserve, merge_overwrite, replace_all (revision preservation!)
+        // 7. Relationship integrity & duplicate archiveCode blocking on import
+        // 7a. Active record referencing missing ID -> BLOCKED across ALL 3 modes
+        const missingRefStores = structuredClone(fullExp.envelope.stores);
+        missingRefStores.episodes[0].ideaId = 'idea-does-not-exist';
+        const missingRefEnv = await T.createBackupEnvelope(missingRefStores, { exportedAt: '2026-12-31T14:10:00.000Z' });
+        const missingRefPrev = await T.validateAndPreviewBackup(JSON.stringify(missingRefEnv), 'missing-ref.json', T.db);
+        check('Import BLOCKED when active record references missing ID',
+          !missingRefPrev.canImport &&
+          missingRefPrev.blockedByMode.merge_preserve.length > 0 &&
+          missingRefPrev.blockedByMode.merge_overwrite.length > 0 &&
+          missingRefPrev.blockedByMode.replace_all.length > 0
+        );
+
+        // 7b. Active record referencing trashed ID -> BLOCKED across ALL 3 modes
+        const trashedRefStores = structuredClone(fullExp.envelope.stores);
+        trashedRefStores.ideas[0].deletedAt = '2026-12-31T14:15:00.000Z';
+        const trashedRefEnv = await T.createBackupEnvelope(trashedRefStores, { exportedAt: '2026-12-31T14:15:00.000Z' });
+        const trashedRefPrev = await T.validateAndPreviewBackup(JSON.stringify(trashedRefEnv), 'trashed-ref.json', T.db);
+        check('Import BLOCKED when active record references trashed ID',
+          !trashedRefPrev.canImport &&
+          trashedRefPrev.blockedByMode.merge_preserve.length > 0 &&
+          trashedRefPrev.blockedByMode.merge_overwrite.length > 0 &&
+          trashedRefPrev.blockedByMode.replace_all.length > 0
+        );
+
+        // 7c. Duplicate active archiveCode inside backup -> BLOCKED
+        const dupCodeStores = structuredClone(fullExp.envelope.stores);
+        dupCodeStores.ideas.push({
+          ...dupCodeStores.ideas[0],
+          id: 'idea-dup-code',
+          title: 'Second Idea Same Code',
+          deletedAt: null,
+        });
+        const dupCodeEnv = await T.createBackupEnvelope(dupCodeStores, { exportedAt: '2026-12-31T14:20:00.000Z' });
+        const dupCodePrev = await T.validateAndPreviewBackup(JSON.stringify(dupCodeEnv), 'dup-code.json', T.db);
+        check('Duplicate active archiveCode inside backup BLOCKED',
+          !dupCodePrev.canImport && dupCodePrev.duplicateArchiveCodes.length === 1
+        );
+
+        // 7d. Cross-DB duplicate archiveCode (different ID, same active code) blocks merge modes
+        await T.saveRecord('idea', {
+          id: 'idea-local-code', archiveCode: 'IDEA-CROSS', title: 'Local Cross',
+          genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+          createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+        });
+        const crossOnlyStores = structuredClone(fullExp.envelope.stores);
+        crossOnlyStores.ideas.push({
+          id: 'idea-incoming-cross', archiveCode: 'IDEA-CROSS', title: 'Incoming Cross',
+          genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+          createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+        });
+        const crossOnlyEnv = await T.createBackupEnvelope(crossOnlyStores, { exportedAt: '2026-12-31T14:22:00.000Z' });
+        const crossPrev = await T.validateAndPreviewBackup(JSON.stringify(crossOnlyEnv), 'cross-dup.json', T.db);
+        check('Cross-DB duplicate archiveCode blocks merge_preserve & merge_overwrite while keeping replace_all eligible',
+          crossPrev.canImport &&
+          crossPrev.blockedByMode.merge_preserve.length > 0 &&
+          crossPrev.blockedByMode.merge_overwrite.length > 0 &&
+          crossPrev.blockedByMode.replace_all.length === 0
+        );
+        await T.db.ideas.delete('idea-local-code');
+
+        // 7e. Trashed orphan inside backup stays allowed as informational warning (not active broken link)
+        const orphanTrashStores = structuredClone(fullExp.envelope.stores);
+        orphanTrashStores.publishingRecords.push({
+          id: 'pub-orphan-trashed', archiveCode: 'PUB-999', episodeId: 'ep-permanently-deleted',
+          platform: 'youtube', title: 'Old Draft', description: '', uploadStatus: 'draft',
+          publishDate: null, publishedUrl: '',
+          createdAt: now, updatedAt: now, deletedAt: '2026-12-31T14:00:00.000Z', revision: 1,
+        });
+        const orphanTrashEnv = await T.createBackupEnvelope(orphanTrashStores, { exportedAt: '2026-12-31T14:25:00.000Z' });
+        const orphanTrashPrev = await T.validateAndPreviewBackup(JSON.stringify(orphanTrashEnv), 'orphan-trash.json', T.db);
+        check('Trashed orphan inside backup produces warning without falsely bricking backup restore',
+          orphanTrashPrev.canImport &&
+          orphanTrashPrev.relationshipIssues.some((i) => i.sourceDeleted && i.kind === 'missing')
+        );
+
+        // 8. Stale preview detection (DB modified between preview & confirmation)
+        const stalePreview = await T.validateAndPreviewBackup(fullExp.json, fullExp.fileName, T.db);
         await T.saveRecord('idea', { ...(await T.db.ideas.get('idea-1')), title: 'Local Edited Title' });
+        let staleBlocked = false;
+        try {
+          await T.executeBackupImport(stalePreview, 'merge_preserve', { confirmed: true });
+        } catch (err) {
+          staleBlocked = String(err?.message || '').includes('changed after this backup was previewed');
+        }
+        check('Stale preview rejected cleanly when DB changed before confirmation', staleBlocked);
+
+        // 9. Conflicts, merge_preserve, merge_overwrite, and hardened replace_all rollback enforcement
         const revCountBeforeMerge = await T.db.revisions.count();
         const conflictPreview = await T.validateAndPreviewBackup(fullExp.json, fullExp.fileName, T.db);
         check('Conflict detected against local edit', conflictPreview.conflictRecordsCount >= 1);
 
-        // merge_preserve leaves local record untouched
         await T.executeBackupImport(conflictPreview, 'merge_preserve', { confirmed: true });
         check('merge_preserve does NOT overwrite local edit', (await T.db.ideas.get('idea-1')).title === 'Local Edited Title');
 
-        // merge_overwrite snapshots local edit BEFORE updating
-        const owRes = await T.executeBackupImport(conflictPreview, 'merge_overwrite', { confirmed: true });
+        // Re-preview (since merge_preserve appended SYS-IMPORT activity event!)
+        const overwritePreview = await T.validateAndPreviewBackup(fullExp.json, fullExp.fileName, T.db);
+        const owRes = await T.executeBackupImport(overwritePreview, 'merge_overwrite', { confirmed: true });
         check('merge_overwrite updates record and saves pre-import snapshot',
           (await T.db.ideas.get('idea-1')).title === 'The Clockmaker Vault' &&
           owRes.preUpdateSnapshotsCreated >= 1 &&
           (await T.db.revisions.count()) >= revCountBeforeMerge + 1
         );
 
-        // replace_all requires destructiveConfirmed AND preserves ALL existing revision history
+        // Re-preview for replace_all safeguard tests
+        const replacePreview = await T.validateAndPreviewBackup(fullExp.json, fullExp.fileName, T.db);
         const revCountBeforeReplace = await T.db.revisions.count();
-        let replaceBlockedWithoutConfirm = false;
-        try { await T.executeBackupImport(conflictPreview, 'replace_all', { confirmed: true, destructiveConfirmed: false }); }
-        catch { replaceBlockedWithoutConfirm = true; }
-        check('replace_all blocked without destructiveConfirmed', replaceBlockedWithoutConfirm);
+        const validRb = await makeRollbackPrep();
 
-        const repRes = await T.executeBackupImport(conflictPreview, 'replace_all', { confirmed: true, destructiveConfirmed: true });
-        check('replace_all preserves existing local revision history',
+        let rbNoDestructive = false;
+        try {
+          await T.executeBackupImport(replacePreview, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: false,
+            rollbackPrepared: validRb,
+            rollbackSavedAcknowledged: true,
+          });
+        } catch { rbNoDestructive = true; }
+        check('replace_all blocked without destructiveConfirmed', rbNoDestructive);
+
+        let rbNoPrep = false;
+        try {
+          await T.executeBackupImport(replacePreview, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: true,
+            rollbackPrepared: null,
+            rollbackSavedAcknowledged: true,
+          });
+        } catch { rbNoPrep = true; }
+        check('replace_all blocked without rollbackPrepared', rbNoPrep);
+
+        let rbNoAck = false;
+        try {
+          await T.executeBackupImport(replacePreview, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: true,
+            rollbackPrepared: validRb,
+            rollbackSavedAcknowledged: false,
+          });
+        } catch { rbNoAck = true; }
+        check('replace_all blocked without rollbackSavedAcknowledged', rbNoAck);
+
+        let rbBadDigest = false;
+        try {
+          await T.executeBackupImport(replacePreview, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: true,
+            rollbackPrepared: { ...validRb, digest: 'not-a-sha256' },
+            rollbackSavedAcknowledged: true,
+          });
+        } catch { rbBadDigest = true; }
+        check('replace_all blocked with malformed rollback SHA-256 digest', rbBadDigest);
+
+        let rbStaleDigest = false;
+        try {
+          await T.executeBackupImport(replacePreview, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: true,
+            rollbackPrepared: { ...validRb, databaseSnapshotDigest: '0'.repeat(64) },
+            rollbackSavedAcknowledged: true,
+          });
+        } catch { rbStaleDigest = true; }
+        check('replace_all blocked when rollback DB snapshot digest does not match live DB', rbStaleDigest);
+
+        const repRes = await T.executeBackupImport(replacePreview, 'replace_all', {
+          confirmed: true,
+          destructiveConfirmed: true,
+          rollbackPrepared: validRb,
+          rollbackSavedAcknowledged: true,
+        });
+        check('replace_all succeeds with all safeguards and preserves existing local revisions',
           repRes.revisionsPreserved === revCountBeforeReplace &&
           (await T.db.revisions.count()) >= revCountBeforeReplace
         );
 
-        // 8. REAL MULTI-STORE TRANSACTION ROLLBACK TEST
-        const beforeIdeas = await T.db.ideas.toArray();
-        const beforeRevs = await T.db.revisions.count();
-        const beforeEps = await T.db.episodes.toArray();
+        // 10. FULL 12-STORE TRANSACTION ROLLBACK TESTS (merge_overwrite + replace_all)
+        const beforeOverwriteAll = await snapshotAllStores();
         const modStores = structuredClone(fullExp.envelope.stores);
-        modStores.ideas[0].title = 'SHOULD ROLLBACK';
+        modStores.ideas[0].title = 'SHOULD ROLLBACK OVERWRITE';
         modStores.episodes.push({
           ...ep1.record, id: 'ep-rollback-should-not-exist', archiveCode: 'EP-999', title: 'Rollback Ep',
         });
         const modEnv = await T.createBackupEnvelope(modStores, { exportedAt: '2026-12-31T15:00:00.000Z' });
         const modPrev = await T.validateAndPreviewBackup(JSON.stringify(modEnv), 'rb.json', T.db);
-        let rollbackThrew = false;
+        let owRollbackThrew = false;
         try {
           await T.executeBackupImport(modPrev, 'merge_overwrite', {
             confirmed: true,
             _injectErrorAfterWrites: 2,
           });
-        } catch { rollbackThrew = true; }
-        const afterIdeas = await T.db.ideas.toArray();
-        const afterRevs = await T.db.revisions.count();
-        const afterEps = await T.db.episodes.toArray();
-        check('Deliberate mid-transaction failure rolls back ALL stores completely',
-          rollbackThrew &&
-          JSON.stringify(beforeIdeas) === JSON.stringify(afterIdeas) &&
-          beforeRevs === afterRevs &&
-          JSON.stringify(beforeEps) === JSON.stringify(afterEps)
+        } catch { owRollbackThrew = true; }
+        const afterOverwriteAll = await snapshotAllStores();
+        check('merge_overwrite simulated failure threw error', owRollbackThrew);
+        for (const storeName of T.ALL_STORE_NAMES) {
+          check('12-store rollback (merge_overwrite) intact for ' + storeName,
+            T.canonicalizeJson(beforeOverwriteAll[storeName]) === T.canonicalizeJson(afterOverwriteAll[storeName])
+          );
+        }
+
+        const beforeReplaceAll = await snapshotAllStores();
+        const rbForFail = await makeRollbackPrep('TIA-Studio-PreReplace-FailTest.json');
+        let repRollbackThrew = false;
+        try {
+          await T.executeBackupImport(modPrev, 'replace_all', {
+            confirmed: true,
+            destructiveConfirmed: true,
+            rollbackPrepared: rbForFail,
+            rollbackSavedAcknowledged: true,
+            _injectErrorAfterWrites: 2,
+          });
+        } catch { repRollbackThrew = true; }
+        const afterReplaceAll = await snapshotAllStores();
+        check('replace_all simulated failure threw error', repRollbackThrew);
+        for (const storeName of T.ALL_STORE_NAMES) {
+          check('12-store rollback (replace_all) intact for ' + storeName,
+            T.canonicalizeJson(beforeReplaceAll[storeName]) === T.canonicalizeJson(afterReplaceAll[storeName])
+          );
+        }
+
+        // 11. Trash relationship blocking: individual, bulk chains, mutual cycles, archiveCode collisions
+        await T.softDeleteRecord('idea', 'idea-1');
+        await T.softDeleteRecord('episode', 'ep-1');
+        await T.softDeleteRecord('script', 'scr-1');
+
+        const trashedChain = await T.listTrashedRecords();
+        const trashIdea = trashedChain.find((i) => i.id === 'idea-1');
+        const trashEp = trashedChain.find((i) => i.id === 'ep-1');
+        const trashScr = trashedChain.find((i) => i.id === 'scr-1');
+        check('listTrashedRecords marks idea-1 individually restorable and ep-1/scr-1 blocked',
+          trashIdea?.canRestoreIndividually === true &&
+          trashEp?.canRestoreIndividually === false &&
+          trashScr?.canRestoreIndividually === false
         );
 
-        // 9. Trash soft delete, recovery, conflict, relationship warning, permanent delete, Empty Trash
-        await T.softDeleteRecord('idea', 'idea-1');
-        const trashed1 = await T.listTrashedRecords();
-        check('Soft delete moves idea-1 to Trash', trashed1.some((i) => i.id === 'idea-1'));
-        check('Active idea count excludes trashed record', (await T.db.ideas.toArray()).filter((r) => r.deletedAt === null).length === 0);
+        const singleEpBlocked = await T.restoreFromTrash('episode', 'ep-1');
+        check('Single restore of ep-1 BLOCKED while idea-1 is still trashed',
+          singleEpBlocked.restored === 0 &&
+          singleEpBlocked.blockedByRelationships.length === 1 &&
+          (await T.db.episodes.get('ep-1')).deletedAt !== null
+        );
 
-        // Seed colliding active idea with same archiveCode IDEA-001
+        // Bulk restore full chain [idea-1, ep-1, scr-1] together -> succeeds atomically!
+        const chainRestoreRes = await T.restoreMultipleFromTrash([
+          { entityType: 'idea', id: 'idea-1' },
+          { entityType: 'episode', id: 'ep-1' },
+          { entityType: 'script', id: 'scr-1' },
+        ]);
+        check('Bulk restore of linked chain [idea-1, ep-1, scr-1] succeeds atomically',
+          chainRestoreRes.restored === 3 &&
+          chainRestoreRes.blockedByRelationships.length === 0 &&
+          (await T.db.ideas.get('idea-1')).deletedAt === null &&
+          (await T.db.episodes.get('ep-1')).deletedAt === null &&
+          (await T.db.scripts.get('scr-1')).deletedAt === null
+        );
+
+        // Mutual character references (char-a <-> char-b)
+        await T.saveRecord('character', {
+          id: 'char-a', archiveCode: 'CHR-A', name: 'Marcus', role: 'Lead',
+          description: '', visualRules: '', driveReferenceUrl: '', driveReferenceFileId: null,
+          relationships: [{ targetCharacterId: 'char-b', relation: 'Partner', notes: '' }],
+          approvalStatus: 'draft', createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+        });
+        await T.saveRecord('character', {
+          id: 'char-b', archiveCode: 'CHR-B', name: 'Nadia', role: 'Analyst',
+          description: '', visualRules: '', driveReferenceUrl: '', driveReferenceFileId: null,
+          relationships: [{ targetCharacterId: 'char-a', relation: 'Partner', notes: '' }],
+          approvalStatus: 'draft', createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+        });
+        await T.softDeleteRecord('character', 'char-a');
+        await T.softDeleteRecord('character', 'char-b');
+
+        const soloCharABlocked = await T.restoreFromTrash('character', 'char-a');
+        check('Single restore of mutually referencing char-a alone is BLOCKED',
+          soloCharABlocked.restored === 0 &&
+          soloCharABlocked.blockedByRelationships.length === 1 &&
+          (await T.db.characters.get('char-a')).deletedAt !== null
+        );
+
+        const mutualRestoreRes = await T.restoreMultipleFromTrash([
+          { entityType: 'character', id: 'char-a' },
+          { entityType: 'character', id: 'char-b' },
+        ]);
+        check('Bulk restore of mutually referencing [char-a, char-b] succeeds atomically',
+          mutualRestoreRes.restored === 2 &&
+          mutualRestoreRes.blockedByRelationships.length === 0 &&
+          (await T.db.characters.get('char-a')).deletedAt === null &&
+          (await T.db.characters.get('char-b')).deletedAt === null
+        );
+
+        // Fixed-point pruning: missing parent blocks child AND grandchild while independent record restores
+        await T.db.ideas.put({
+          id: 'idea-ok', archiveCode: 'IDEA-OK', title: 'Independent',
+          genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+          createdAt: now, updatedAt: now, deletedAt: now, revision: 1,
+        });
+        await T.db.episodes.put({
+          id: 'ep-orphan', archiveCode: 'EP-ORPH', title: 'Orphan Ep', stage: 'Idea',
+          ideaId: 'idea-permanently-gone', scriptId: null, approvalStatus: 'draft',
+          targetPublishDate: null, narrationStatus: 'not_started', editingStatus: 'not_started',
+          scenes: [], qcChecklist: [], notes: '',
+          createdAt: now, updatedAt: now, deletedAt: now, revision: 1,
+        });
+        await T.db.scripts.put({
+          id: 'scr-child', archiveCode: 'SCR-ORPH', title: 'Child Script', episodeId: 'ep-orphan',
+          body: '', narration: '', editorialFeedback: '', approvalStatus: 'draft',
+          estimatedDurationSec: 60, createdAt: now, updatedAt: now, deletedAt: now, revision: 1,
+        });
+        const pruneRes = await T.restoreMultipleFromTrash([
+          { entityType: 'idea', id: 'idea-ok' },
+          { entityType: 'episode', id: 'ep-orphan' },
+          { entityType: 'script', id: 'scr-child' },
+        ]);
+        check('Fixed-point pruning restores independent idea-ok and blocks both ep-orphan and scr-child',
+          pruneRes.restored === 1 &&
+          pruneRes.blockedByRelationships.length === 2 &&
+          (await T.db.ideas.get('idea-ok')).deletedAt === null &&
+          (await T.db.episodes.get('ep-orphan')).deletedAt !== null &&
+          (await T.db.scripts.get('scr-child')).deletedAt !== null
+        );
+
+        // archiveCode collision inside Trash restore
+        await T.softDeleteRecord('idea', 'idea-1');
         await T.saveRecord('idea', {
           id: 'idea-collision', archiveCode: 'IDEA-001', title: 'Colliding Active',
           genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
@@ -485,10 +810,15 @@ async function main() {
         const colRes = await T.restoreFromTrash('idea', 'idea-1');
         check('Trash restore blocks archiveCode conflict safely', colRes.restored === 0 && colRes.conflicts.length === 1);
 
-        // Move colliding record to Trash too, then bulk restore idea-1 cleanly
+        // Duplicate archiveCode inside same bulk Trash restore batch
         await T.softDeleteRecord('idea', 'idea-collision');
-        const bulkRes = await T.restoreMultipleFromTrash([{ entityType: 'idea', id: 'idea-1' }]);
-        check('Trash restore succeeds once conflict cleared', bulkRes.restored === 1 && (await T.db.ideas.get('idea-1')).deletedAt === null);
+        const batchDupRes = await T.restoreMultipleFromTrash([
+          { entityType: 'idea', id: 'idea-1' },
+          { entityType: 'idea', id: 'idea-collision' },
+        ]);
+        check('Bulk Trash restore blocks duplicate archiveCode within the same batch',
+          batchDupRes.restored === 0 && batchDupRes.conflicts.length === 2
+        );
 
         // Permanent delete refuses without confirmation, preserves revisions when confirmed
         const revBeforePerm = await T.db.revisions.count();
@@ -502,18 +832,17 @@ async function main() {
           (await T.db.revisions.count()) >= revBeforePerm
         );
 
-        // Empty Trash removes all trashed records atomically and preserves revisions
-        await T.softDeleteRecord('character', 'char-1');
-        await T.softDeleteRecord('episode', 'ep-1');
+        // Empty Trash removes remaining trashed records atomically and preserves revisions
+        const trashedBeforeEmpty = (await T.listTrashedRecords()).length;
         const revBeforeEmpty = await T.db.revisions.count();
         const emptyRes = await T.emptyTrash({ confirmed: true });
-        check('Empty Trash deletes trashed records and preserves revisions',
-          emptyRes.deleted === 2 &&
+        check('Empty Trash deletes all trashed records and preserves revisions',
+          emptyRes.deleted === trashedBeforeEmpty &&
           (await T.listTrashedRecords()).length === 0 &&
           (await T.db.revisions.count()) >= revBeforeEmpty
         );
 
-        // 10. Operation lock prevents concurrent overlapping calls
+        // 12. Operation lock prevents concurrent overlapping calls
         let lockErrorCaught = false;
         let releaseLock;
         const hold = T.withStorageLock('held-op', () => new Promise((res) => { releaseLock = res; }));
@@ -535,14 +864,36 @@ async function main() {
     console.log(`\nALL ${report.totalChecks} REAL-INDEXEDDB STAGE 2 INTEGRATION CHECKS PASSED!`);
   } finally {
     cdp?.close();
+    server.closeAllConnections?.();
+    server.close();
     proc.kill('SIGTERM');
     await new Promise((r) => {
       if (proc.exitCode !== null) r();
-      else proc.once('exit', r);
+      else {
+        const timer = setTimeout(() => {
+          proc.kill('SIGKILL');
+          r();
+        }, 3000);
+        proc.once('exit', () => {
+          clearTimeout(timer);
+          r();
+        });
+      }
     });
-    server.close();
-    fs.rmSync(tmpDir, { recursive: true, force: true });
-    fs.rmSync(chromeDir, { recursive: true, force: true });
+    for (const dir of [tmpDir, chromeDir]) {
+      for (let attempt = 0; attempt < 5; attempt += 1) {
+        try {
+          fs.rmSync(dir, { recursive: true, force: true });
+          break;
+        } catch (err) {
+          if (attempt === 4) {
+            if (err && (err.code === 'ENOTEMPTY' || err.code === 'EBUSY')) break;
+            throw err;
+          }
+          await new Promise((r) => setTimeout(r, 150));
+        }
+      }
+    }
   }
 }
 
