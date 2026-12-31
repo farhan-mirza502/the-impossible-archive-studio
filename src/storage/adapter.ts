@@ -12,6 +12,7 @@ export interface StudioCounts {
   publishingRecords: number;
   analyticsRecords: number;
   revisions: number;
+  activity: number;
   trashedRecords: number;
   pendingApprovals: number;
 }

@@ -4,6 +4,8 @@ import { CommandCenterPage } from '@/features/command/CommandCenterPage';
 import { ModulePlaceholderPage } from '@/features/modules/ModulePlaceholderPage';
 import { NotFoundPage } from '@/features/not-found/NotFoundPage';
 import { SystemPage } from '@/features/system/SystemPage';
+import { RevisionHistoryPage } from '@/features/system/RevisionHistoryPage';
+import { TrashPage } from '@/features/system/TrashPage';
 import { AppShell } from './AppShell';
 
 export function App() {
@@ -23,6 +25,8 @@ export function App() {
             <Route path="/publishing" element={<ModulePlaceholderPage moduleId="publishing" />} />
             <Route path="/analytics" element={<ModulePlaceholderPage moduleId="analytics" />} />
             <Route path="/system" element={<SystemPage />} />
+            <Route path="/system/revisions" element={<RevisionHistoryPage />} />
+            <Route path="/system/trash" element={<TrashPage />} />
             <Route path="*" element={<NotFoundPage />} />
           </Routes>
         </AppShell>
