@@ -400,6 +400,28 @@ describe('entityTypeSchema, revisionSnapshotSchema, activityEventSchema & studio
     });
     assert.equal(act.archiveCode, '');
     assert.equal(
+      schemas.activityEventSchema.parse({
+        id: 'act-soft',
+        entityType: 'idea',
+        entityId: 'idea-1',
+        action: 'soft_deleted',
+        summary: 'Moved to Trash',
+        createdAt: TS_Z,
+      }).action,
+      'soft_deleted',
+    );
+    assert.equal(
+      schemas.activityEventSchema.parse({
+        id: 'act-perm',
+        entityType: 'idea',
+        entityId: 'idea-1',
+        action: 'permanently_deleted',
+        summary: 'Permanently deleted from Trash',
+        createdAt: TS_Z,
+      }).action,
+      'permanently_deleted',
+    );
+    assert.equal(
       schemas.activityEventSchema.safeParse({
         id: 'act-1',
         entityType: 'episode',

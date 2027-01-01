@@ -936,7 +936,7 @@ export async function permanentlyDeleteRecord(
         entityType,
         entityId: existing.id,
         archiveCode: existing.archiveCode,
-        action: 'soft_deleted',
+        action: 'permanently_deleted',
         summary: `Permanently deleted ${entry.label} from Trash: ${entry.getTitle(existing)}`,
         createdAt: now,
       });
@@ -1031,7 +1031,7 @@ export async function emptyTrash(options: {
         entityType: 'idea',
         entityId: 'system-empty-trash',
         archiveCode: 'SYS-TRASH',
-        action: 'soft_deleted',
+        action: 'permanently_deleted',
         summary: `Emptied Trash (${deleted} ${deleted === 1 ? 'record' : 'records'} permanently deleted; revisions preserved).`,
         createdAt: now,
       });

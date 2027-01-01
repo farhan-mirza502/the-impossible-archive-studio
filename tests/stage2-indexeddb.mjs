@@ -973,6 +973,16 @@ async function main() {
         check('Trash restore blocks archiveCode conflict safely', colRes.restored === 0 && colRes.conflicts.length === 1);
 
         await T.softDeleteRecord('idea', 'idea-collision');
+        const softDelActs = (await T.db.activity.toArray()).filter(
+          (a) => a.entityId === 'idea-collision' && a.action === 'soft_deleted',
+        );
+        const softDelWrongActs = (await T.db.activity.toArray()).filter(
+          (a) => a.entityId === 'idea-collision' && a.action === 'permanently_deleted',
+        );
+        check('softDeleteRecord logs soft_deleted (and not permanently_deleted)',
+          softDelActs.length === 1 && softDelWrongActs.length === 0
+        );
+
         const batchDupRes = await T.restoreMultipleFromTrash([
           { entityType: 'idea', id: 'idea-ok' },
           { entityType: 'idea', id: 'idea-collision' },
@@ -1029,10 +1039,18 @@ async function main() {
 
         const revBeforePerm = await T.db.revisions.count();
         const permRes = await T.permanentlyDeleteRecord('idea', 'idea-collision', { confirmed: true });
-        check('Permanent delete removes entity and preserves revisions',
+        const permActs = (await T.db.activity.toArray()).filter(
+          (a) => a.entityId === 'idea-collision' && a.action === 'permanently_deleted',
+        );
+        const softAfterPermActs = (await T.db.activity.toArray()).filter(
+          (a) => a.entityId === 'idea-collision' && a.action === 'soft_deleted',
+        );
+        check('Permanent delete removes entity, preserves revisions, and logs permanently_deleted',
           permRes.deleted === 1 &&
           !(await T.db.ideas.get('idea-collision')) &&
-          (await T.db.revisions.count()) >= revBeforePerm
+          (await T.db.revisions.count()) >= revBeforePerm &&
+          permActs.length === 1 &&
+          softAfterPermActs.length === 1
         );
 
         // Empty Trash rollback test across ALL 12 stores, then real Empty Trash
@@ -1052,10 +1070,15 @@ async function main() {
         const trashedBeforeEmpty = (await T.listTrashedRecords()).length;
         const revBeforeEmpty = await T.db.revisions.count();
         const emptyRes = await T.emptyTrash({ confirmed: true });
-        check('Empty Trash deletes all unreferenced trashed records and preserves revisions',
+        const emptyActs = (await T.db.activity.toArray()).filter(
+          (a) => a.entityId === 'system-empty-trash',
+        );
+        check('Empty Trash deletes all unreferenced trashed records, preserves revisions, and logs permanently_deleted',
           emptyRes.deleted === trashedBeforeEmpty &&
           (await T.listTrashedRecords()).length === 0 &&
-          (await T.db.revisions.count()) >= revBeforeEmpty
+          (await T.db.revisions.count()) >= revBeforeEmpty &&
+          emptyActs.length === 1 &&
+          emptyActs[0].action === 'permanently_deleted'
         );
 
         // 12. Operation lock prevents concurrent overlapping calls
