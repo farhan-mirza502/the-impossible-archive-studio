@@ -699,10 +699,40 @@ async function main() {
           );
         }
 
-        // 11. Trash relationship blocking: individual, bulk chains, mutual cycles, archiveCode collisions
-        await T.softDeleteRecord('idea', 'idea-1');
-        await T.softDeleteRecord('episode', 'ep-1');
+        // 11. Safe deletion blocking & Trash relationship recovery
+        // 11a. softDeleteRecord BLOCKED when active dependent records reference target (all 12 stores unchanged)
+        const beforeSoftDelBlocked = await snapshotAllStores();
+        let softDelBlockedErr = null;
+        try {
+          await T.softDeleteRecord('idea', 'idea-1');
+        } catch (err) { softDelBlockedErr = err; }
+        const afterSoftDelBlocked = await snapshotAllStores();
+        check('softDeleteRecord BLOCKED when active episode references idea-1',
+          softDelBlockedErr?.name === 'DependentRecordsError' &&
+          Array.isArray(softDelBlockedErr?.dependents) &&
+          softDelBlockedErr.dependents.some((d) => d.sourceId === 'ep-1' && d.field === 'ideaId') &&
+          T.canonicalizeJson(beforeSoftDelBlocked) === T.canonicalizeJson(afterSoftDelBlocked)
+        );
+
+        // 11b. softDeleteRecord rollback check on leaf record (all 12 stores unchanged)
+        const beforeSoftDelRb = await snapshotAllStores();
+        let softDelRbThrew = false;
+        try {
+          await T.softDeleteRecord('asset', 'ast-1', { _injectErrorBeforeCommit: true });
+        } catch { softDelRbThrew = true; }
+        const afterSoftDelRb = await snapshotAllStores();
+        check('softDeleteRecord simulated failure threw error', softDelRbThrew);
+        for (const storeName of T.ALL_STORE_NAMES) {
+          check('12-store rollback (softDeleteRecord) intact for ' + storeName,
+            T.canonicalizeJson(beforeSoftDelRb[storeName]) === T.canonicalizeJson(afterSoftDelRb[storeName])
+          );
+        }
+
+        // 11c. Valid leaf-to-root soft deletion: ast-1 -> scr-1 -> ep-1 -> idea-1
+        await T.softDeleteRecord('asset', 'ast-1');
         await T.softDeleteRecord('script', 'scr-1');
+        await T.softDeleteRecord('episode', 'ep-1');
+        await T.softDeleteRecord('idea', 'idea-1');
 
         const trashedChain = await T.listTrashedRecords();
         const trashIdea = trashedChain.find((i) => i.id === 'idea-1');
@@ -721,25 +751,27 @@ async function main() {
           (await T.db.episodes.get('ep-1')).deletedAt !== null
         );
 
-        // Bulk restore full chain [idea-1, ep-1, scr-1] together -> succeeds atomically!
+        // Bulk restore full chain [idea-1, ep-1, scr-1, ast-1] together -> succeeds atomically!
         const chainRestoreRes = await T.restoreMultipleFromTrash([
           { entityType: 'idea', id: 'idea-1' },
           { entityType: 'episode', id: 'ep-1' },
           { entityType: 'script', id: 'scr-1' },
+          { entityType: 'asset', id: 'ast-1' },
         ]);
-        check('Bulk restore of linked chain [idea-1, ep-1, scr-1] succeeds atomically',
-          chainRestoreRes.restored === 3 &&
+        check('Bulk restore of linked chain [idea-1, ep-1, scr-1, ast-1] succeeds atomically',
+          chainRestoreRes.restored === 4 &&
           chainRestoreRes.blockedByRelationships.length === 0 &&
           (await T.db.ideas.get('idea-1')).deletedAt === null &&
           (await T.db.episodes.get('ep-1')).deletedAt === null &&
-          (await T.db.scripts.get('scr-1')).deletedAt === null
+          (await T.db.scripts.get('scr-1')).deletedAt === null &&
+          (await T.db.assets.get('ast-1')).deletedAt === null
         );
 
-        // Mutual character references (char-a <-> char-b)
+        // 11d. Mutual character references created safely: char-a -> char-b -> update char-a
         await T.saveRecord('character', {
           id: 'char-a', archiveCode: 'CHR-A', name: 'Marcus', role: 'Lead',
           description: '', visualRules: '', driveReferenceUrl: '', driveReferenceFileId: null,
-          relationships: [{ targetCharacterId: 'char-b', relation: 'Partner', notes: '' }],
+          relationships: [],
           approvalStatus: 'draft', createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
         });
         await T.saveRecord('character', {
@@ -748,8 +780,21 @@ async function main() {
           relationships: [{ targetCharacterId: 'char-a', relation: 'Partner', notes: '' }],
           approvalStatus: 'draft', createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
         });
-        await T.softDeleteRecord('character', 'char-a');
-        await T.softDeleteRecord('character', 'char-b');
+        await T.saveRecord('character', {
+          ...(await T.db.characters.get('char-a')),
+          relationships: [{ targetCharacterId: 'char-b', relation: 'Partner', notes: '' }],
+        });
+
+        // Soft-deleting char-a alone while active char-b references it MUST be blocked
+        let soloDelCharBlocked = null;
+        try { await T.softDeleteRecord('character', 'char-a'); } catch (err) { soloDelCharBlocked = err; }
+        check('softDeleteRecord BLOCKED on char-a while active char-b references it',
+          soloDelCharBlocked?.name === 'DependentRecordsError'
+        );
+
+        // Place both into Trash directly (simulating mutual archive) and verify restore safeguards
+        await T.db.characters.put({ ...(await T.db.characters.get('char-a')), deletedAt: now });
+        await T.db.characters.put({ ...(await T.db.characters.get('char-b')), deletedAt: now });
 
         const soloCharABlocked = await T.restoreFromTrash('character', 'char-a');
         check('Single restore of mutually referencing char-a alone is BLOCKED',
@@ -769,7 +814,7 @@ async function main() {
           (await T.db.characters.get('char-b')).deletedAt === null
         );
 
-        // Fixed-point pruning: missing parent blocks child AND grandchild while independent record restores
+        // 11e. Fixed-point pruning: missing parent blocks child AND grandchild while independent record restores
         await T.db.ideas.put({
           id: 'idea-ok', archiveCode: 'IDEA-OK', title: 'Independent',
           genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
@@ -800,31 +845,189 @@ async function main() {
           (await T.db.scripts.get('scr-child')).deletedAt !== null
         );
 
-        // archiveCode collision inside Trash restore
-        await T.softDeleteRecord('idea', 'idea-1');
+        // 11f. saveRecord integrity checks (duplicate active archiveCode, missing ref, trashed ref, rollback)
+        const beforeSaveChecks = await snapshotAllStores();
+        let saveDupCodeBlocked = false;
+        try {
+          await T.saveRecord('idea', {
+            id: 'idea-dup-save', archiveCode: 'IDEA-001', title: 'Dup Code',
+            genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+            createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+          });
+        } catch (err) { saveDupCodeBlocked = String(err?.message || '').includes('Duplicate active archive code'); }
+        check('saveRecord BLOCKED duplicate active archiveCode', saveDupCodeBlocked);
+
+        let saveMissingRefBlocked = false;
+        try {
+          await T.saveRecord('script', {
+            id: 'scr-bad-ref', archiveCode: 'SCR-BAD', title: 'Bad Ref Script', episodeId: 'ep-missing-xyz',
+            body: '', narration: '', editorialFeedback: '', approvalStatus: 'draft',
+            estimatedDurationSec: 30, createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+          });
+        } catch (err) { saveMissingRefBlocked = String(err?.message || '').includes('missing reference'); }
+        check('saveRecord BLOCKED missing reference', saveMissingRefBlocked);
+
+        // Seed a trashed episode to verify saveRecord blocks referencing a trashed record
+        let saveTrashedRefBlocked = false;
+        try {
+          await T.saveRecord('script', {
+            id: 'scr-trash-ref', archiveCode: 'SCR-TRASH', title: 'Trashed Ref Script', episodeId: 'ep-orphan',
+            body: '', narration: '', editorialFeedback: '', approvalStatus: 'draft',
+            estimatedDurationSec: 30, createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+          });
+        } catch (err) { saveTrashedRefBlocked = String(err?.message || '').includes('trashed reference'); }
+        check('saveRecord BLOCKED trashed reference', saveTrashedRefBlocked);
+
+        let saveRbThrew = false;
+        try {
+          await T.saveRecord('idea', {
+            id: 'idea-rb-save', archiveCode: 'IDEA-RBSAVE', title: 'Should Rollback',
+            genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+            createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+          }, { _injectErrorBeforeCommit: true });
+        } catch { saveRbThrew = true; }
+        const afterSaveChecks = await snapshotAllStores();
+        check('saveRecord failed checks & simulated rollback leave ALL 12 stores unchanged',
+          saveRbThrew && T.canonicalizeJson(beforeSaveChecks) === T.canonicalizeJson(afterSaveChecks)
+        );
+
+        // 11g. restoreRevision cross-entity validation (missing ref, trashed ref, archiveCode collision, rollback)
+        await T.db.revisions.put({
+          id: 'rev-missing-ref', entityType: 'script', entityId: 'scr-1', revision: 88,
+          snapshotJson: JSON.stringify({
+            ...(await T.db.scripts.get('scr-1')),
+            episodeId: 'ep-no-longer-exists',
+          }),
+          reason: 'Old snapshot with missing episode', createdAt: now,
+        });
+        const beforeRevMissing = await snapshotAllStores();
+        let revMissingBlocked = false;
+        try { await T.restoreRevision('rev-missing-ref', { confirmed: true }); }
+        catch (err) { revMissingBlocked = String(err?.message || '').includes('missing reference'); }
+        check('restoreRevision BLOCKED missing reference with ALL 12 stores unchanged',
+          revMissingBlocked && T.canonicalizeJson(beforeRevMissing) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        await T.db.revisions.put({
+          id: 'rev-trashed-ref', entityType: 'script', entityId: 'scr-1', revision: 89,
+          snapshotJson: JSON.stringify({
+            ...(await T.db.scripts.get('scr-1')),
+            episodeId: 'ep-orphan',
+          }),
+          reason: 'Old snapshot with trashed episode', createdAt: now,
+        });
+        const beforeRevTrashed = await snapshotAllStores();
+        let revTrashedBlocked = false;
+        try { await T.restoreRevision('rev-trashed-ref', { confirmed: true }); }
+        catch (err) { revTrashedBlocked = String(err?.message || '').includes('trashed reference'); }
+        check('restoreRevision BLOCKED trashed reference with ALL 12 stores unchanged',
+          revTrashedBlocked && T.canonicalizeJson(beforeRevTrashed) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        // ArchiveCode collision: deleted record snapshot tries to re-create with code now held by active idea-ok
+        await T.db.revisions.put({
+          id: 'rev-code-collision', entityType: 'idea', entityId: 'idea-deleted-old', revision: 1,
+          snapshotJson: JSON.stringify({
+            id: 'idea-deleted-old', archiveCode: 'IDEA-OK', title: 'Old Deleted Idea',
+            genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
+            createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
+          }),
+          reason: 'Deleted idea colliding with IDEA-OK', createdAt: now,
+        });
+        const beforeRevCode = await snapshotAllStores();
+        let revCodeBlocked = false;
+        try { await T.restoreRevision('rev-code-collision', { confirmed: true }); }
+        catch (err) { revCodeBlocked = String(err?.message || '').includes('Duplicate active archive code'); }
+        check('restoreRevision BLOCKED duplicate active archiveCode with ALL 12 stores unchanged',
+          revCodeBlocked && T.canonicalizeJson(beforeRevCode) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        // Valid revision restore rollback test across ALL 12 stores
+        const revValidId = (await T.listRevisions({ entityType: 'idea', entityId: 'idea-1' }))[0].id;
+        const beforeRevRb = await snapshotAllStores();
+        let revRbThrew = false;
+        try {
+          await T.restoreRevision(revValidId, { confirmed: true, _injectErrorBeforeCommit: true });
+        } catch { revRbThrew = true; }
+        const afterRevRb = await snapshotAllStores();
+        check('restoreRevision simulated failure threw error', revRbThrew);
+        for (const storeName of T.ALL_STORE_NAMES) {
+          check('12-store rollback (restoreRevision) intact for ' + storeName,
+            T.canonicalizeJson(beforeRevRb[storeName]) === T.canonicalizeJson(afterRevRb[storeName])
+          );
+        }
+
+        // Clean up test revisions
+        await T.db.revisions.delete('rev-missing-ref');
+        await T.db.revisions.delete('rev-trashed-ref');
+        await T.db.revisions.delete('rev-code-collision');
+
+        // 11h. archiveCode collision & duplicate batch inside Trash restore (clean leaf-to-root via independent idea-ok)
+        await T.softDeleteRecord('idea', 'idea-ok');
         await T.saveRecord('idea', {
-          id: 'idea-collision', archiveCode: 'IDEA-001', title: 'Colliding Active',
+          id: 'idea-collision', archiveCode: 'IDEA-OK', title: 'Colliding Active',
           genre: '', hook: '', premise: '', rating: null, status: 'spark', notes: '',
           createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
         });
-        const colRes = await T.restoreFromTrash('idea', 'idea-1');
+        const colRes = await T.restoreFromTrash('idea', 'idea-ok');
         check('Trash restore blocks archiveCode conflict safely', colRes.restored === 0 && colRes.conflicts.length === 1);
 
-        // Duplicate archiveCode inside same bulk Trash restore batch
         await T.softDeleteRecord('idea', 'idea-collision');
         const batchDupRes = await T.restoreMultipleFromTrash([
-          { entityType: 'idea', id: 'idea-1' },
+          { entityType: 'idea', id: 'idea-ok' },
           { entityType: 'idea', id: 'idea-collision' },
         ]);
         check('Bulk Trash restore blocks duplicate archiveCode within the same batch',
           batchDupRes.restored === 0 && batchDupRes.conflicts.length === 2
         );
 
-        // Permanent delete refuses without confirmation, preserves revisions when confirmed
-        const revBeforePerm = await T.db.revisions.count();
+        // 11i. permanentlyDeleteRecord & emptyTrash dependent-blocking + rollback verification
+        // Simulate legacy/corrupted trashed record still referenced by active ep-1
+        await T.db.ideas.put({ ...(await T.db.ideas.get('idea-1')), deletedAt: now });
+        const trashedWithDep = await T.listTrashedRecords();
+        const idea1TrashInfo = trashedWithDep.find((i) => i.id === 'idea-1');
+        check('listTrashedRecords marks idea-1 canDeletePermanently: false when active ep-1 references it',
+          idea1TrashInfo?.canDeletePermanently === false &&
+          idea1TrashInfo?.activeDependents.some((d) => d.sourceId === 'ep-1')
+        );
+
+        const beforePermBlocked = await snapshotAllStores();
+        let permDepBlocked = null;
+        try { await T.permanentlyDeleteRecord('idea', 'idea-1', { confirmed: true }); }
+        catch (err) { permDepBlocked = err; }
+        check('permanentlyDeleteRecord BLOCKED when active ep-1 references idea-1 (all 12 stores unchanged)',
+          permDepBlocked?.name === 'DependentRecordsError' &&
+          T.canonicalizeJson(beforePermBlocked) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        const beforeEmptyBlocked = await snapshotAllStores();
+        let emptyDepBlocked = null;
+        try { await T.emptyTrash({ confirmed: true }); }
+        catch (err) { emptyDepBlocked = err; }
+        check('emptyTrash BLOCKED atomically when any trashed record has active dependents (nothing deleted)',
+          emptyDepBlocked?.name === 'DependentRecordsError' &&
+          Boolean(await T.db.ideas.get('idea-collision')) &&
+          T.canonicalizeJson(beforeEmptyBlocked) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        // Restore idea-1 back to active (clear simulated legacy state) before valid delete tests
+        await T.db.ideas.put({ ...(await T.db.ideas.get('idea-1')), deletedAt: null });
+
+        // Permanent delete refuses without confirmation, rolls back on failure, preserves revisions when confirmed
+        const beforePermRb = await snapshotAllStores();
         let permRefused = false;
         try { await T.permanentlyDeleteRecord('idea', 'idea-collision', { confirmed: false }); } catch { permRefused = true; }
         check('Permanent delete refused without confirmed:true', permRefused);
+
+        let permRbThrew = false;
+        try {
+          await T.permanentlyDeleteRecord('idea', 'idea-collision', { confirmed: true, _injectErrorBeforeCommit: true });
+        } catch { permRbThrew = true; }
+        check('permanentlyDeleteRecord simulated failure rolls back ALL 12 stores',
+          permRbThrew && T.canonicalizeJson(beforePermRb) === T.canonicalizeJson(await snapshotAllStores())
+        );
+
+        const revBeforePerm = await T.db.revisions.count();
         const permRes = await T.permanentlyDeleteRecord('idea', 'idea-collision', { confirmed: true });
         check('Permanent delete removes entity and preserves revisions',
           permRes.deleted === 1 &&
@@ -832,11 +1035,24 @@ async function main() {
           (await T.db.revisions.count()) >= revBeforePerm
         );
 
-        // Empty Trash removes remaining trashed records atomically and preserves revisions
+        // Empty Trash rollback test across ALL 12 stores, then real Empty Trash
+        const beforeEmptyRb = await snapshotAllStores();
+        let emptyRbThrew = false;
+        try {
+          await T.emptyTrash({ confirmed: true, _injectErrorBeforeCommit: true });
+        } catch { emptyRbThrew = true; }
+        const afterEmptyRb = await snapshotAllStores();
+        check('emptyTrash simulated failure threw error', emptyRbThrew);
+        for (const storeName of T.ALL_STORE_NAMES) {
+          check('12-store rollback (emptyTrash) intact for ' + storeName,
+            T.canonicalizeJson(beforeEmptyRb[storeName]) === T.canonicalizeJson(afterEmptyRb[storeName])
+          );
+        }
+
         const trashedBeforeEmpty = (await T.listTrashedRecords()).length;
         const revBeforeEmpty = await T.db.revisions.count();
         const emptyRes = await T.emptyTrash({ confirmed: true });
-        check('Empty Trash deletes all trashed records and preserves revisions',
+        check('Empty Trash deletes all unreferenced trashed records and preserves revisions',
           emptyRes.deleted === trashedBeforeEmpty &&
           (await T.listTrashedRecords()).length === 0 &&
           (await T.db.revisions.count()) >= revBeforeEmpty

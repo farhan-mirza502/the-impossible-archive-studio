@@ -1,5 +1,6 @@
 import type { ActivityEventRecord, EntityType, RevisionSnapshotRecord } from '@/domain/schemas';
 import {
+  checkDuplicateArchiveCodes,
   checkRelationshipIntegrity,
   validateRecordSafety,
   type BackupStoresData,
@@ -11,7 +12,9 @@ import {
   ENTITY_REGISTRY,
   ENTITY_STORE_NAMES,
   ENTITY_TYPES,
+  getEntityTypeByStore,
   type AnyEntityRecord,
+  type EntityStoreName,
 } from './entityRegistry';
 import { withStorageLock } from './operationLock';
 
@@ -28,6 +31,29 @@ export interface RestoreRevisionResult<T extends AnyEntityRecord = AnyEntityReco
   restoredFromRevisionId: string;
 }
 
+export interface DependentReference {
+  sourceStore: EntityStoreName;
+  sourceEntityType: EntityType;
+  sourceLabel: string;
+  sourceId: string;
+  sourceArchiveCode: string;
+  sourceTitle: string;
+  field: string;
+  targetStore: EntityStoreName;
+  targetId: string;
+  message: string;
+}
+
+export class DependentRecordsError extends Error {
+  readonly dependents: DependentReference[];
+
+  constructor(message: string, dependents: DependentReference[]) {
+    super(message);
+    this.name = 'DependentRecordsError';
+    this.dependents = dependents;
+  }
+}
+
 export interface TrashItem {
   entityType: EntityType;
   entityLabel: string;
@@ -39,6 +65,8 @@ export interface TrashItem {
   revision: number;
   relationshipIssues: RelationshipIssue[];
   canRestoreIndividually: boolean;
+  activeDependents: DependentReference[];
+  canDeletePermanently: boolean;
 }
 
 export interface TrashRestoreResult {
@@ -84,11 +112,129 @@ function assertValidAndSafe(entityType: EntityType, value: unknown): AnyEntityRe
   return parsed.data;
 }
 
+function getMutationTables(database: TiaStudioDatabase) {
+  return [
+    ...ENTITY_STORE_NAMES.map((n) => database.table(n)),
+    database.revisions,
+    database.activity,
+  ];
+}
+
+async function readAllEntityStores(
+  database: TiaStudioDatabase,
+): Promise<Partial<BackupStoresData>> {
+  const snap = {} as Partial<BackupStoresData>;
+  for (const name of ENTITY_STORE_NAMES) {
+    snap[name] = (await database.table(name).toArray()) as Record<string, unknown>[];
+  }
+  return snap;
+}
+
+function replaceRecordInSnap(
+  storeSnap: Partial<BackupStoresData>,
+  storeName: EntityStoreName,
+  record: AnyEntityRecord,
+): Partial<BackupStoresData> {
+  const existingRows = (storeSnap[storeName] ?? []) as unknown as AnyEntityRecord[];
+  const nextRows = existingRows.filter((r) => r.id !== record.id);
+  nextRows.push(record);
+  return {
+    ...storeSnap,
+    [storeName]: nextRows as unknown as Record<string, unknown>[],
+  };
+}
+
+/**
+ * Finds all active (non-trashed) records that would be left with broken
+ * references if the given target records were removed or moved to Trash.
+ * Reuses `checkRelationshipIntegrity()` so mutation checks match backup validation 1:1.
+ */
+function findActiveDependents(
+  storeSnap: Partial<BackupStoresData>,
+  targets: Array<{ storeName: EntityStoreName; id: string }>,
+): DependentReference[] {
+  if (targets.length === 0) return [];
+  const targetKeys = new Set(targets.map((t) => `${t.storeName}::${t.id}`));
+
+  const candidateSnap = {} as Partial<BackupStoresData>;
+  for (const name of ENTITY_STORE_NAMES) {
+    const rows = storeSnap[name] ?? [];
+    candidateSnap[name] = rows.filter((row) => !targetKeys.has(`${name}::${String(row.id)}`));
+  }
+
+  const issues = checkRelationshipIntegrity(candidateSnap).filter(
+    (i) => !i.sourceDeleted && targetKeys.has(`${i.targetStore}::${i.targetId}`),
+  );
+
+  return issues.map((issue) => {
+    const sourceEntityType = getEntityTypeByStore(issue.sourceStore);
+    const sourceEntry = ENTITY_REGISTRY[sourceEntityType];
+    const sourceRow = (storeSnap[issue.sourceStore] ?? []).find(
+      (r) => String(r.id) === issue.sourceId,
+    ) as unknown as AnyEntityRecord | undefined;
+    const sourceTitle = sourceRow ? sourceEntry.getTitle(sourceRow) : issue.sourceId;
+
+    return {
+      sourceStore: issue.sourceStore,
+      sourceEntityType,
+      sourceLabel: sourceEntry.label,
+      sourceId: issue.sourceId,
+      sourceArchiveCode: issue.sourceArchiveCode,
+      sourceTitle,
+      field: issue.field,
+      targetStore: issue.targetStore,
+      targetId: issue.targetId,
+      message: `${sourceEntry.label} "${sourceTitle}" (${issue.sourceArchiveCode || issue.sourceId}) references this record via ${issue.field}.`,
+    };
+  });
+}
+
+function formatDependentList(dependents: DependentReference[]): string {
+  const preview = dependents
+    .slice(0, 4)
+    .map((d) => `${d.sourceLabel} "${d.sourceTitle}" (${d.sourceArchiveCode || d.sourceId}, ${d.field})`)
+    .join('; ');
+  const extra = dependents.length > 4 ? ` (+${dependents.length - 4} more)` : '';
+  return `${preview}${extra}`;
+}
+
+/**
+ * Validates that inserting/updating/restoring `record` inside `candidateSnap`
+ * does not introduce duplicate active `archiveCode`s or broken active references
+ * involving `record` (as either source or target).
+ */
+function assertRecordIntegrity(
+  candidateSnap: Partial<BackupStoresData>,
+  storeName: EntityStoreName,
+  recordId: string,
+  actionLabel: string,
+): void {
+  const dupIssues = checkDuplicateArchiveCodes(candidateSnap).filter(
+    (dup) => dup.store === storeName && dup.ids.includes(recordId),
+  );
+  if (dupIssues.length > 0) {
+    throw new Error(`Cannot ${actionLabel}: ${dupIssues[0].message}`);
+  }
+
+  const relIssues = checkRelationshipIntegrity(candidateSnap).filter(
+    (i) =>
+      !i.sourceDeleted &&
+      ((i.sourceStore === storeName && i.sourceId === recordId) ||
+        (i.targetStore === storeName && i.targetId === recordId)),
+  );
+  if (relIssues.length > 0) {
+    const first = relIssues[0];
+    const kindDesc = first.kind === 'missing' ? 'missing reference' : 'trashed reference';
+    throw new Error(`Cannot ${actionLabel} — ${kindDesc}: ${first.message}`);
+  }
+}
+
 /**
  * Transactionally saves a record and creates an automatic revision snapshot of
  * the previous version whenever meaningful content changed.
  *
  * - No duplicate snapshot when content is identical (ignoring updatedAt/revision).
+ * - Prevents duplicate active `archiveCode` values and missing/trashed references.
  * - Failed validation or DB errors abort atomically with zero misleading revisions.
  */
 export async function saveRecord<T extends AnyEntityRecord>(
@@ -97,6 +243,8 @@ export async function saveRecord<T extends AnyEntityRecord>(
   options?: {
     reason?: string;
     database?: TiaStudioDatabase;
+    /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
+    _injectErrorBeforeCommit?: boolean;
   },
 ): Promise<SaveRecordResult<T>> {
   const database = options?.database ?? db;
@@ -107,7 +255,8 @@ export async function saveRecord<T extends AnyEntityRecord>(
     const table = entry.getTable(database);
     const now = new Date().toISOString();
 
-    return database.transaction('rw', [table, database.revisions, database.activity], async () => {
+    return database.transaction('rw', getMutationTables(database), async () => {
+      const storeSnap = await readAllEntityStores(database);
       const existing = (await table.get(validatedInput.id)) as T | undefined;
 
       if (!existing) {
@@ -117,6 +266,10 @@ export async function saveRecord<T extends AnyEntityRecord>(
           updatedAt: now,
           revision: 1,
         } as T;
+
+        const candidateSnap = replaceRecordInSnap(storeSnap, entry.storeName, createdRecord);
+        assertRecordIntegrity(candidateSnap, entry.storeName, createdRecord.id, 'save record');
+
         await table.put(createdRecord);
 
         const act: ActivityEventRecord = {
@@ -129,6 +282,10 @@ export async function saveRecord<T extends AnyEntityRecord>(
           createdAt: now,
         };
         await database.activity.put(act);
+
+        if (options?._injectErrorBeforeCommit) {
+          throw new Error('Simulated multi-store transaction failure during save.');
+        }
 
         return {
           record: createdRecord,
@@ -152,6 +309,17 @@ export async function saveRecord<T extends AnyEntityRecord>(
         };
       }
 
+      const nextRecord = {
+        ...validatedInput,
+        id: existing.id,
+        createdAt: existing.createdAt,
+        updatedAt: now,
+        revision: existing.revision + 1,
+      } as T;
+
+      const candidateSnap = replaceRecordInSnap(storeSnap, entry.storeName, nextRecord);
+      assertRecordIntegrity(candidateSnap, entry.storeName, nextRecord.id, 'save record');
+
       const revisionId = makeId('rev');
       const snapshot: RevisionSnapshotRecord = {
         id: revisionId,
@@ -163,14 +331,6 @@ export async function saveRecord<T extends AnyEntityRecord>(
         createdAt: now,
       };
       await database.revisions.put(snapshot);
-
-      const nextRecord = {
-        ...validatedInput,
-        id: existing.id,
-        createdAt: existing.createdAt,
-        updatedAt: now,
-        revision: existing.revision + 1,
-      } as T;
       await table.put(nextRecord);
 
       await database.activity.put({
@@ -182,6 +342,10 @@ export async function saveRecord<T extends AnyEntityRecord>(
         summary: `Updated ${entry.label}: ${entry.getTitle(nextRecord)} (rev ${nextRecord.revision})`,
         createdAt: now,
       });
+
+      if (options?._injectErrorBeforeCommit) {
+        throw new Error('Simulated multi-store transaction failure during save.');
+      }
 
       return {
         record: nextRecord,
@@ -248,7 +412,9 @@ export function parseRevisionSnapshot(
 
 /**
  * Safely restores a selected revision snapshot.
- * - Refuses incompatible/corrupt snapshots before touching the database.
+ * - Reads target revision and all entity stores inside a single atomic transaction.
+ * - Refuses incompatible/corrupt snapshots before writing anything.
+ * - Prevents duplicate active `archiveCode` values and missing/trashed references.
  * - Preserves the current version as a "Pre-restore snapshot" before overwriting.
  * - Preserves record identity (`id`, `createdAt`, `archiveCode`) and increments `revision`.
  */
@@ -257,6 +423,8 @@ export async function restoreRevision(
   options?: {
     confirmed: boolean;
     database?: TiaStudioDatabase;
+    /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
+    _injectErrorBeforeCommit?: boolean;
   },
 ): Promise<RestoreRevisionResult> {
   if (!options?.confirmed) {
@@ -265,24 +433,40 @@ export async function restoreRevision(
   const database = options.database ?? db;
 
   return withStorageLock('revision restore', async () => {
-    const targetRev = await database.revisions.get(revisionId);
-    if (!targetRev) {
-      throw new Error('The selected revision could not be found.');
-    }
-
-    const parsed = parseRevisionSnapshot(targetRev);
-    if (!parsed.ok) {
-      throw new Error(`Cannot restore incompatible revision: ${parsed.error}`);
-    }
-
-    const entry = ENTITY_REGISTRY[targetRev.entityType];
-    const table = entry.getTable(database);
     const now = new Date().toISOString();
 
-    return database.transaction('rw', [table, database.revisions, database.activity], async () => {
-      const current = await table.get(targetRev.entityId);
-      let preRestoreRevisionId: string | null = null;
+    return database.transaction('rw', getMutationTables(database), async () => {
+      const targetRev = await database.revisions.get(revisionId);
+      if (!targetRev) {
+        throw new Error('The selected revision could not be found.');
+      }
 
+      const parsed = parseRevisionSnapshot(targetRev);
+      if (!parsed.ok) {
+        throw new Error(`Cannot restore incompatible revision: ${parsed.error}`);
+      }
+
+      const entry = ENTITY_REGISTRY[targetRev.entityType];
+      const table = entry.getTable(database);
+      const storeSnap = await readAllEntityStores(database);
+      const current = await table.get(targetRev.entityId);
+
+      const candidateRecord: AnyEntityRecord = {
+        ...parsed.record,
+        id: current ? current.id : targetRev.entityId,
+        createdAt: current ? current.createdAt : parsed.record.createdAt,
+        archiveCode: current ? current.archiveCode : parsed.record.archiveCode,
+        updatedAt: now,
+        revision: (current ? current.revision : targetRev.revision) + 1,
+        deletedAt: current ? current.deletedAt : null,
+      };
+
+      const restoredRecord = assertValidAndSafe(targetRev.entityType, candidateRecord);
+
+      const candidateSnap = replaceRecordInSnap(storeSnap, entry.storeName, restoredRecord);
+      assertRecordIntegrity(candidateSnap, entry.storeName, restoredRecord.id, 'restore revision');
+
+      let preRestoreRevisionId: string | null = null;
       if (current) {
         preRestoreRevisionId = makeId('rev');
         await database.revisions.put({
@@ -296,16 +480,6 @@ export async function restoreRevision(
         });
       }
 
-      const restoredRecord: AnyEntityRecord = {
-        ...parsed.record,
-        id: current ? current.id : targetRev.entityId,
-        createdAt: current ? current.createdAt : parsed.record.createdAt,
-        archiveCode: current ? current.archiveCode : parsed.record.archiveCode,
-        updatedAt: now,
-        revision: (current ? current.revision : targetRev.revision) + 1,
-        deletedAt: current ? current.deletedAt : null,
-      };
-
       await table.put(restoredRecord);
 
       await database.activity.put({
@@ -318,6 +492,10 @@ export async function restoreRevision(
         createdAt: now,
       });
 
+      if (options?._injectErrorBeforeCommit) {
+        throw new Error('Simulated multi-store transaction failure during revision restore.');
+      }
+
       return {
         record: restoredRecord,
         preRestoreRevisionId,
@@ -329,12 +507,17 @@ export async function restoreRevision(
 
 /**
  * Moves a supported entity record into recoverable Trash (`deletedAt = now`).
- * Never permanently erases the record or its revision history.
+ * Blocks deletion atomically if active dependent records still reference this record.
+ * Never permanently erases the record, its dependents, or its revision history.
  */
 export async function softDeleteRecord(
   entityType: EntityType,
   id: string,
-  options?: { database?: TiaStudioDatabase },
+  options?: {
+    database?: TiaStudioDatabase;
+    /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
+    _injectErrorBeforeCommit?: boolean;
+  },
 ): Promise<AnyEntityRecord> {
   const database = options?.database ?? db;
   const entry = ENTITY_REGISTRY[entityType];
@@ -342,13 +525,24 @@ export async function softDeleteRecord(
 
   return withStorageLock('move to Trash', async () => {
     const now = new Date().toISOString();
-    return database.transaction('rw', [table, database.revisions, database.activity], async () => {
+    return database.transaction('rw', getMutationTables(database), async () => {
       const existing = await table.get(id);
       if (!existing) {
         throw new Error(`${entry.label} "${id}" does not exist.`);
       }
       if (existing.deletedAt !== null) {
         return existing;
+      }
+
+      const storeSnap = await readAllEntityStores(database);
+      const dependents = findActiveDependents(storeSnap, [
+        { storeName: entry.storeName, id: existing.id },
+      ]);
+      if (dependents.length > 0) {
+        throw new DependentRecordsError(
+          `Cannot move ${entry.label} "${entry.getTitle(existing)}" (${existing.archiveCode}) to Trash because ${dependents.length} active ${dependents.length === 1 ? 'record depends' : 'records depend'} on it: ${formatDependentList(dependents)}. Remove or update those references first.`,
+          dependents,
+        );
       }
 
       await database.revisions.put({
@@ -379,6 +573,10 @@ export async function softDeleteRecord(
         createdAt: now,
       });
 
+      if (options?._injectErrorBeforeCommit) {
+        throw new Error('Simulated multi-store transaction failure during soft delete.');
+      }
+
       return trashed;
     });
   });
@@ -386,7 +584,8 @@ export async function softDeleteRecord(
 
 /**
  * Lists all soft-deleted (Trash) records across the 9 entity stores with
- * outgoing relationship warnings.
+ * outgoing restore-blocking relationship issues AND incoming active dependents
+ * that block permanent deletion.
  */
 export async function listTrashedRecords(
   database: TiaStudioDatabase = db,
@@ -394,16 +593,9 @@ export async function listTrashedRecords(
   const allStores = await database.transaction(
     'r',
     ENTITY_STORE_NAMES.map((n) => database.table(n)),
-    async () => {
-      const snap = {} as Partial<BackupStoresData>;
-      for (const name of ENTITY_STORE_NAMES) {
-        snap[name] = (await database.table(name).toArray()) as Record<string, unknown>[];
-      }
-      return snap;
-    },
+    async () => readAllEntityStores(database),
   );
 
-  // Check relationship integrity treating trashed records as if active? Compute store map directly:
   const items: TrashItem[] = [];
   for (const entityType of ENTITY_TYPES) {
     const entry = ENTITY_REGISTRY[entityType];
@@ -423,6 +615,10 @@ export async function listTrashedRecords(
         (i) => i.sourceStore === entry.storeName && i.sourceId === row.id && !i.sourceDeleted,
       );
 
+      const activeDependents = findActiveDependents(allStores, [
+        { storeName: entry.storeName, id: row.id },
+      ]);
+
       items.push({
         entityType,
         entityLabel: entry.label,
@@ -434,6 +630,8 @@ export async function listTrashedRecords(
         revision: row.revision,
         relationshipIssues: issues,
         canRestoreIndividually: issues.length === 0,
+        activeDependents,
+        canDeletePermanently: activeDependents.length === 0,
       });
     }
   }
@@ -679,12 +877,18 @@ export async function restoreFromTrash(
 
 /**
  * Permanently removes a single trashed record after deliberate confirmation.
+ * Blocks deletion atomically if active dependent records still reference this record.
  * Existing revision history is preserved for audit/recovery.
  */
 export async function permanentlyDeleteRecord(
   entityType: EntityType,
   id: string,
-  options: { confirmed: boolean; database?: TiaStudioDatabase },
+  options: {
+    confirmed: boolean;
+    database?: TiaStudioDatabase;
+    /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
+    _injectErrorBeforeCommit?: boolean;
+  },
 ): Promise<PermanentDeleteResult> {
   if (!options.confirmed) {
     throw new Error('Explicit confirmation is required for permanent deletion.');
@@ -695,13 +899,24 @@ export async function permanentlyDeleteRecord(
 
   return withStorageLock('permanent delete', async () => {
     const now = new Date().toISOString();
-    return database.transaction('rw', [table, database.revisions, database.activity], async () => {
+    return database.transaction('rw', getMutationTables(database), async () => {
       const existing = await table.get(id);
       if (!existing) {
         return { deleted: 0, revisionsPreserved: true };
       }
       if (existing.deletedAt === null) {
         throw new Error('Only records currently in Trash can be permanently deleted.');
+      }
+
+      const storeSnap = await readAllEntityStores(database);
+      const dependents = findActiveDependents(storeSnap, [
+        { storeName: entry.storeName, id: existing.id },
+      ]);
+      if (dependents.length > 0) {
+        throw new DependentRecordsError(
+          `Cannot permanently delete ${entry.label} "${entry.getTitle(existing)}" (${existing.archiveCode}) because ${dependents.length} active ${dependents.length === 1 ? 'record depends' : 'records depend'} on it: ${formatDependentList(dependents)}. Remove or update those references first.`,
+          dependents,
+        );
       }
 
       await database.revisions.put({
@@ -726,6 +941,10 @@ export async function permanentlyDeleteRecord(
         createdAt: now,
       });
 
+      if (options._injectErrorBeforeCommit) {
+        throw new Error('Simulated multi-store transaction failure during permanent delete.');
+      }
+
       return { deleted: 1, revisionsPreserved: true };
     });
   });
@@ -733,11 +952,15 @@ export async function permanentlyDeleteRecord(
 
 /**
  * Permanently deletes all records currently in Trash inside a single atomic
- * transaction. Requires explicit confirmation and preserves revision history.
+ * transaction. Blocks the entire operation if removing any trashed record
+ * would leave active dependent records with broken references.
+ * Requires explicit confirmation and preserves revision history.
  */
 export async function emptyTrash(options: {
   confirmed: boolean;
   database?: TiaStudioDatabase;
+  /** Test-only hook to simulate a mid-transaction failure and verify rollback. */
+  _injectErrorBeforeCommit?: boolean;
 }): Promise<PermanentDeleteResult> {
   if (!options.confirmed) {
     throw new Error('Explicit confirmation is required to empty Trash.');
@@ -746,46 +969,75 @@ export async function emptyTrash(options: {
 
   return withStorageLock('empty Trash', async () => {
     const now = new Date().toISOString();
-    const tables = [
-      ...ENTITY_STORE_NAMES.map((n) => database.table(n)),
-      database.revisions,
-      database.activity,
-    ];
 
-    return database.transaction('rw', tables, async () => {
-      let deleted = 0;
+    return database.transaction('rw', getMutationTables(database), async () => {
+      const storeSnap = await readAllEntityStores(database);
+      const trashedTargets: Array<{
+        entityType: EntityType;
+        storeName: EntityStoreName;
+        id: string;
+        row: AnyEntityRecord;
+      }> = [];
 
       for (const entityType of ENTITY_TYPES) {
         const entry = ENTITY_REGISTRY[entityType];
-        const table = entry.getTable(database);
-        const rows = await table.toArray();
-        const trashed = rows.filter((r) => typeof r.deletedAt === 'string');
-
-        for (const row of trashed) {
-          await database.revisions.put({
-            id: makeId('rev'),
-            entityType,
-            entityId: row.id,
-            revision: row.revision,
-            snapshotJson: JSON.stringify(row),
-            reason: 'Final snapshot before Empty Trash',
-            createdAt: now,
-          });
-          await table.delete(row.id);
-          deleted += 1;
+        const rows = (storeSnap[entry.storeName] ?? []) as unknown as AnyEntityRecord[];
+        for (const row of rows) {
+          if (typeof row.deletedAt === 'string') {
+            trashedTargets.push({
+              entityType,
+              storeName: entry.storeName,
+              id: row.id,
+              row,
+            });
+          }
         }
       }
 
-      if (deleted > 0) {
-        await database.activity.put({
-          id: makeId('act'),
-          entityType: 'idea',
-          entityId: 'system-empty-trash',
-          archiveCode: 'SYS-TRASH',
-          action: 'soft_deleted',
-          summary: `Emptied Trash (${deleted} ${deleted === 1 ? 'record' : 'records'} permanently deleted; revisions preserved).`,
+      if (trashedTargets.length === 0) {
+        return { deleted: 0, revisionsPreserved: true };
+      }
+
+      const dependents = findActiveDependents(
+        storeSnap,
+        trashedTargets.map((t) => ({ storeName: t.storeName, id: t.id })),
+      );
+      if (dependents.length > 0) {
+        throw new DependentRecordsError(
+          `Cannot empty Trash because ${dependents.length} active ${dependents.length === 1 ? 'reference depends' : 'references depend'} on trashed records: ${formatDependentList(dependents)}. Restore the referenced items or update the dependent records first.`,
+          dependents,
+        );
+      }
+
+      let deleted = 0;
+      for (const target of trashedTargets) {
+        const entry = ENTITY_REGISTRY[target.entityType];
+        const table = entry.getTable(database);
+        await database.revisions.put({
+          id: makeId('rev'),
+          entityType: target.entityType,
+          entityId: target.row.id,
+          revision: target.row.revision,
+          snapshotJson: JSON.stringify(target.row),
+          reason: 'Final snapshot before Empty Trash',
           createdAt: now,
         });
+        await table.delete(target.row.id);
+        deleted += 1;
+      }
+
+      await database.activity.put({
+        id: makeId('act'),
+        entityType: 'idea',
+        entityId: 'system-empty-trash',
+        archiveCode: 'SYS-TRASH',
+        action: 'soft_deleted',
+        summary: `Emptied Trash (${deleted} ${deleted === 1 ? 'record' : 'records'} permanently deleted; revisions preserved).`,
+        createdAt: now,
+      });
+
+      if (options._injectErrorBeforeCommit) {
+        throw new Error('Simulated multi-store transaction failure during Empty Trash.');
       }
 
       return { deleted, revisionsPreserved: true };

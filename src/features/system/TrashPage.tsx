@@ -129,7 +129,7 @@ export function TrashPage() {
   };
 
   const handleConfirmPermanentDelete = async () => {
-    if (!deleteTarget || busy) return;
+    if (!deleteTarget || busy || !deleteTarget.canDeletePermanently) return;
     setBusy(true);
     setFeedback(null);
     try {
@@ -175,6 +175,9 @@ export function TrashPage() {
       setBusy(false);
     }
   };
+
+  const itemsBlockingEmptyTrash = (items ?? []).filter((item) => !item.canDeletePermanently);
+  const canEmptyTrash = itemsBlockingEmptyTrash.length === 0;
 
   return (
     <div className="stack-lg">
@@ -296,6 +299,19 @@ export function TrashPage() {
                     </div>
                   ) : null}
 
+                  {item.activeDependents.length > 0 ? (
+                    <div className="stack-sm">
+                      <span className="meta-label" style={{ color: '#b36b5e' }}>
+                        Permanent delete blocked — active dependents
+                      </span>
+                      <ul className="issue-list issue-list--error">
+                        {item.activeDependents.slice(0, 3).map((dep, idx) => (
+                          <li key={idx}>{dep.message}</li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+
                   <div className="card-actions">
                     <button
                       type="button"
@@ -314,11 +330,16 @@ export function TrashPage() {
                     <button
                       type="button"
                       className="btn btn--danger-outline btn--sm"
-                      disabled={busy}
+                      disabled={busy || !item.canDeletePermanently}
                       onClick={() => setDeleteTarget(item)}
+                      title={
+                        !item.canDeletePermanently
+                          ? 'Blocked because active records still reference this item.'
+                          : undefined
+                      }
                     >
                       <Trash2 size={14} aria-hidden="true" />
-                      Delete permanently
+                      {item.canDeletePermanently ? 'Delete permanently' : 'Delete blocked'}
                     </button>
                   </div>
                 </li>
@@ -346,12 +367,37 @@ export function TrashPage() {
 
       <ConfirmDialog
         open={emptyConfirmOpen && !!items}
-        title={`Empty Trash (${items?.length ?? 0} records)?`}
-        description={`This will permanently remove all ${items?.length ?? 0} ${items?.length === 1 ? 'record' : 'records'} from Trash across all modules. Final snapshots and revision history will be preserved.`}
+        title={
+          canEmptyTrash
+            ? `Empty Trash (${items?.length ?? 0} records)?`
+            : 'Empty Trash blocked'
+        }
+        description={
+          canEmptyTrash
+            ? `This will permanently remove all ${items?.length ?? 0} ${items?.length === 1 ? 'record' : 'records'} from Trash across all modules. Final snapshots and revision history will be preserved.`
+            : `${itemsBlockingEmptyTrash.length} trashed ${itemsBlockingEmptyTrash.length === 1 ? 'record is' : 'records are'} still referenced by active records. Empty Trash is blocked to avoid leaving broken references.`
+        }
         confirmLabel="Empty Trash permanently"
         variant="danger"
-        requireCheckboxLabel={`I confirm permanent deletion of ${items?.length ?? 0} trashed ${items?.length === 1 ? 'record' : 'records'}.`}
-        requireTypedPhrase="DELETE"
+        requireCheckboxLabel={
+          canEmptyTrash
+            ? `I confirm permanent deletion of ${items?.length ?? 0} trashed ${items?.length === 1 ? 'record' : 'records'}.`
+            : undefined
+        }
+        requireTypedPhrase={canEmptyTrash ? 'DELETE' : undefined}
+        confirmDisabled={!canEmptyTrash}
+        details={
+          !canEmptyTrash ? (
+            <ul className="issue-list issue-list--error">
+              {itemsBlockingEmptyTrash.slice(0, 4).map((item) => (
+                <li key={itemKey(item)}>
+                  <strong>{item.archiveCode}:</strong>{' '}
+                  {item.activeDependents[0]?.message ?? 'Referenced by an active record.'}
+                </li>
+              ))}
+            </ul>
+          ) : undefined
+        }
         busy={busy}
         onCancel={() => setEmptyConfirmOpen(false)}
         onConfirm={() => void handleConfirmEmptyTrash()}
