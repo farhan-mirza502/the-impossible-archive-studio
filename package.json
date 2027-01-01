@@ -8,6 +8,9 @@
     "build": "tsc -b && vite build",
     "typecheck": "tsc -b --noEmit",
     "test:schemas": "node --test tests/schemas.test.mjs",
+    "test:backup": "node --test tests/backupFormat.test.mjs",
+    "test:idb": "node tests/stage2-indexeddb.mjs",
+    "test": "npm run test:schemas && npm run test:backup && npm run test:idb",
     "preview": "vite preview"
   },
   "dependencies": {

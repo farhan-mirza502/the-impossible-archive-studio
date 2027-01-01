@@ -177,7 +177,15 @@ export const activityEventSchema = z.object({
   entityType: entityTypeSchema,
   entityId: z.string().min(1),
   archiveCode: z.string().default(''),
-  action: z.enum(['created', 'updated', 'stage_changed', 'approved', 'soft_deleted', 'restored']),
+  action: z.enum([
+    'created',
+    'updated',
+    'stage_changed',
+    'approved',
+    'soft_deleted',
+    'permanently_deleted',
+    'restored',
+  ]),
   summary: z.string().min(1),
   createdAt: isoTimestampSchema,
 });

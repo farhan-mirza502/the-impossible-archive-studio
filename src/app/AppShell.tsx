@@ -29,7 +29,9 @@ export function AppShell({ children }: AppShellProps) {
   const overview = useStudioOverview();
 
   const currentModule = STUDIO_MODULES.find((mod) => mod.route === location.pathname);
-  const isDrawerRoute = DRAWER_MODULES.some((mod) => mod.route === location.pathname);
+  const isSystemSubroute = location.pathname.startsWith('/system/');
+  const isDrawerRoute =
+    DRAWER_MODULES.some((mod) => mod.route === location.pathname) || isSystemSubroute;
 
   const primaryBottomModules = BOTTOM_PRIMARY_IDS.map(
     (id) => STUDIO_MODULES.find((mod) => mod.id === id)!,
@@ -45,10 +47,16 @@ export function AppShell({ children }: AppShellProps) {
   }, [location.pathname]);
 
   useEffect(() => {
-    document.title = currentModule
-      ? `${currentModule.title} — TIA STUDIO`
-      : 'TIA STUDIO — The Impossible Archive';
-  }, [currentModule]);
+    if (location.pathname === '/system/revisions') {
+      document.title = 'Revision History — TIA STUDIO';
+    } else if (location.pathname === '/system/trash') {
+      document.title = 'Trash & Recovery — TIA STUDIO';
+    } else {
+      document.title = currentModule
+        ? `${currentModule.title} — TIA STUDIO`
+        : 'TIA STUDIO — The Impossible Archive';
+    }
+  }, [currentModule, location.pathname]);
 
   const storageStatusLabel =
     overview.status === 'error'
@@ -123,14 +131,14 @@ export function AppShell({ children }: AppShellProps) {
             <Link
               id="rail-link-system"
               to={systemModule.route}
-              className={`side-rail__link${location.pathname === systemModule.route ? ' side-rail__link--active' : ''}`}
+              className={`side-rail__link${location.pathname === systemModule.route || isSystemSubroute ? ' side-rail__link--active' : ''}`}
             >
               <ModuleIcon id={systemModule.id} size={17} />
               <span>Data &amp; Backups</span>
             </Link>
           ) : null}
           <span className="meta-label" style={{ padding: '6px 12px 0' }}>
-            Local-first · Stage 1
+            Local-first · Stage 2
           </span>
         </div>
       </aside>

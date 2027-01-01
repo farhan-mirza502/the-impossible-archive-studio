@@ -1,6 +1,6 @@
 import { useEffect, useRef } from 'react';
 import { Link, useLocation } from 'react-router-dom';
-import { ChevronRight, X } from 'lucide-react';
+import { ChevronRight, History, Trash2, X } from 'lucide-react';
 import { DRAWER_MODULES } from '@/domain/modules';
 import { ModuleIcon } from './ModuleIcon';
 
@@ -161,8 +161,38 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
                   <span className="drawer-link__body">
                     <span className="drawer-link__title">{systemModule.title}</span>
                     <span className="drawer-link__sub">
-                      Local IndexedDB health &amp; Drive folder conventions
+                      JSON backups, safe import &amp; storage health
                     </span>
+                  </span>
+                  <ChevronRight size={16} color="#737B83" aria-hidden="true" />
+                </Link>
+                <Link
+                  id="drawer-link-revisions"
+                  to="/system/revisions"
+                  className={`drawer-link${location.pathname === '/system/revisions' ? ' drawer-link--active' : ''}`}
+                  onClick={handleLinkClick}
+                >
+                  <span className="drawer-link__icon">
+                    <History size={17} strokeWidth={1.65} aria-hidden="true" />
+                  </span>
+                  <span className="drawer-link__body">
+                    <span className="drawer-link__title">Revision History</span>
+                    <span className="drawer-link__sub">Inspect, compare &amp; restore snapshots</span>
+                  </span>
+                  <ChevronRight size={16} color="#737B83" aria-hidden="true" />
+                </Link>
+                <Link
+                  id="drawer-link-trash"
+                  to="/system/trash"
+                  className={`drawer-link${location.pathname === '/system/trash' ? ' drawer-link--active' : ''}`}
+                  onClick={handleLinkClick}
+                >
+                  <span className="drawer-link__icon">
+                    <Trash2 size={17} strokeWidth={1.65} aria-hidden="true" />
+                  </span>
+                  <span className="drawer-link__body">
+                    <span className="drawer-link__title">Trash &amp; Recovery</span>
+                    <span className="drawer-link__sub">Recover or permanently delete records</span>
                   </span>
                   <ChevronRight size={16} color="#737B83" aria-hidden="true" />
                 </Link>

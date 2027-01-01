@@ -114,6 +114,7 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     publishingRecords,
     analyticsRecords,
     revisionsCount,
+    activityCount,
     recentActivity,
     health,
   ] = await Promise.all([
@@ -127,6 +128,7 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     db.publishingRecords.toArray(),
     db.analyticsRecords.toArray(),
     db.revisions.count(),
+    db.activity.count(),
     db.activity.orderBy('createdAt').reverse().limit(8).toArray(),
     readStorageHealth(),
   ]);
@@ -218,6 +220,7 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     publishingRecords: activePublishing.length,
     analyticsRecords: activeAnalytics.length,
     revisions: revisionsCount,
+    activity: activityCount,
     trashedRecords,
     pendingApprovals: pendingApprovalItems.length,
   };

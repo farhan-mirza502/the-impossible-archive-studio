@@ -38,7 +38,7 @@ export function CommandCenterPage() {
       <header className="page-header">
         <div className="page-header__top">
           <span className="eyebrow">MOD-01 · Production Desk</span>
-          <span className="badge badge--brass">Stage 1 · Foundation</span>
+          <span className="badge badge--brass">Stage 2 · Data Safety</span>
         </div>
         <h1 className="display-title">Command Center</h1>
         <p className="page-header__desc">
@@ -221,9 +221,9 @@ export function CommandCenterPage() {
                       </span>
                     </div>
                     <div className="kv-row">
-                      <span className="kv-row__key">Last JSON Backup</span>
+                      <span className="kv-row__key">Last Backup Download Initiated</span>
                       <span className="kv-row__val">
-                        {overview.data.health.meta?.lastBackupAt ?? 'None — no backup exists'}
+                        {overview.data.health.meta?.lastBackupAt ?? 'None — no download initiated'}
                       </span>
                     </div>
                     <div className="kv-row">
@@ -238,8 +238,8 @@ export function CommandCenterPage() {
                       <span className="entry-row__title">Local-only · not cloud-synchronised</span>
                       <p className="body-muted">
                         {overview.data.health.meta?.lastBackupAt
-                          ? 'Data stays on this browser only and is not synced to any cloud account.'
-                          : 'No backup exists yet. Clearing browser data or losing this device will erase local records until Stage 2 JSON backup export is active.'}
+                          ? 'Data stays on this browser only and is not synced to any cloud account. Confirm your downloaded JSON copy is saved in Google Drive.'
+                          : 'No backup download has been initiated yet. Export a JSON backup from Data & Backups and copy it safely to Google Drive.'}
                       </p>
                     </div>
                   </div>
@@ -276,20 +276,20 @@ export function CommandCenterPage() {
                   <li className="entry-row">
                     <HardDrive size={17} color="#B08A55" aria-hidden="true" />
                     <div className="entry-row__body">
-                      <span className="entry-row__title">Review Stage 1 on Android</span>
+                      <span className="entry-row__title">Export &amp; test backup recovery</span>
                       <span className="entry-row__sub">
-                        Verify navigation, typography, Archive drawer, and local storage diagnostics
-                        before approving Stage 2.
+                        Open Data &amp; Backups to download a SHA-256 verified JSON backup, preview
+                        an import, inspect Revision History, and review Trash &amp; Recovery.
                       </span>
                     </div>
                   </li>
                   <li className="entry-row">
                     <ShieldCheck size={17} color="#737B83" aria-hidden="true" />
                     <div className="entry-row__body">
-                      <span className="entry-row__title">Stage 2: Backups &amp; Recovery</span>
+                      <span className="entry-row__title">Stage 3: Creative Core Modules</span>
                       <span className="entry-row__sub">
-                        Adds version history viewer, soft-delete Trash recovery, and validated JSON
-                        export/import with rollback snapshots.
+                        Next milestone adds full mobile editing for Idea Vault, Universe Bible, and
+                        Character Database wired to Stage 2 revisions and Trash.
                       </span>
                     </div>
                   </li>
