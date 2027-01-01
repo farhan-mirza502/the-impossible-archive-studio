@@ -1,6 +1,9 @@
 import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { CommandCenterPage } from '@/features/command/CommandCenterPage';
+import { IdeaDetailPage } from '@/features/ideas/IdeaDetailPage';
+import { IdeaEditorPage } from '@/features/ideas/IdeaEditorPage';
+import { IdeaVaultPage } from '@/features/ideas/IdeaVaultPage';
 import { ModulePlaceholderPage } from '@/features/modules/ModulePlaceholderPage';
 import { NotFoundPage } from '@/features/not-found/NotFoundPage';
 import { SystemPage } from '@/features/system/SystemPage';
@@ -15,7 +18,10 @@ export function App() {
         <AppShell>
           <Routes>
             <Route path="/" element={<CommandCenterPage />} />
-            <Route path="/ideas" element={<ModulePlaceholderPage moduleId="ideas" />} />
+            <Route path="/ideas" element={<IdeaVaultPage />} />
+            <Route path="/ideas/new" element={<IdeaEditorPage mode="create" />} />
+            <Route path="/ideas/:id" element={<IdeaDetailPage />} />
+            <Route path="/ideas/:id/edit" element={<IdeaEditorPage mode="edit" />} />
             <Route path="/bible" element={<ModulePlaceholderPage moduleId="bible" />} />
             <Route path="/characters" element={<ModulePlaceholderPage moduleId="characters" />} />
             <Route path="/scripts" element={<ModulePlaceholderPage moduleId="scripts" />} />
