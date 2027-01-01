@@ -52,14 +52,14 @@ export const STUDIO_MODULES: readonly StudioModuleDefinition[] = [
     shortLabel: 'Ideas',
     description:
       'Capture story concepts, titles, genres, hooks, premises, ratings, and development statuses before committing to production.',
-    plannedStage: 'Stage 3',
-    implementedInStage1: false,
+    plannedStage: 'Stage 3 — Active',
+    implementedInStage1: true,
     navPlacement: 'bottom',
     capabilities: [
-      'Concept cards with hook & premise capture',
-      'Genre, rating, and development status filters',
-      'One-tap promotion into Script Room or Episode Production',
-      'Revision snapshots and soft-delete recovery',
+      'Concept cards with hook, premise, and notes capture',
+      'Search, genre, rating, and development status filters',
+      'Promotion status tracking (Script/Episode creation in Stage 4)',
+      'Revision snapshots and soft-delete Trash recovery',
     ],
   },
   {

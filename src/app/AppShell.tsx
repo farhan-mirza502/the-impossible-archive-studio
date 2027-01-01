@@ -28,7 +28,10 @@ export function AppShell({ children }: AppShellProps) {
   const [drawerOpen, setDrawerOpen] = useState(false);
   const overview = useStudioOverview();
 
-  const currentModule = STUDIO_MODULES.find((mod) => mod.route === location.pathname);
+  const isIdeasSubroute = location.pathname.startsWith('/ideas/');
+  const currentModule =
+    STUDIO_MODULES.find((mod) => mod.route === location.pathname) ??
+    (isIdeasSubroute ? STUDIO_MODULES.find((mod) => mod.id === 'ideas') : undefined);
   const isSystemSubroute = location.pathname.startsWith('/system/');
   const isDrawerRoute =
     DRAWER_MODULES.some((mod) => mod.route === location.pathname) || isSystemSubroute;
@@ -51,12 +54,18 @@ export function AppShell({ children }: AppShellProps) {
       document.title = 'Revision History — TIA STUDIO';
     } else if (location.pathname === '/system/trash') {
       document.title = 'Trash & Recovery — TIA STUDIO';
+    } else if (location.pathname === '/ideas/new') {
+      document.title = 'New Idea — TIA STUDIO';
+    } else if (isIdeasSubroute && location.pathname.endsWith('/edit')) {
+      document.title = 'Edit Idea — TIA STUDIO';
+    } else if (isIdeasSubroute) {
+      document.title = 'Idea Details — TIA STUDIO';
     } else {
       document.title = currentModule
         ? `${currentModule.title} — TIA STUDIO`
         : 'TIA STUDIO — The Impossible Archive';
     }
-  }, [currentModule, location.pathname]);
+  }, [currentModule, isIdeasSubroute, location.pathname]);
 
   const storageStatusLabel =
     overview.status === 'error'
@@ -93,7 +102,8 @@ export function AppShell({ children }: AppShellProps) {
         <nav className="side-rail__group" aria-label="Primary modules">
           <span className="side-rail__group-label">Core Studio</span>
           {primaryBottomModules.map((mod) => {
-            const active = location.pathname === mod.route;
+            const active =
+              location.pathname === mod.route || (mod.id === 'ideas' && isIdeasSubroute);
             return (
               <Link
                 key={mod.id}
@@ -138,7 +148,7 @@ export function AppShell({ children }: AppShellProps) {
             </Link>
           ) : null}
           <span className="meta-label" style={{ padding: '6px 12px 0' }}>
-            Local-first · Stage 2
+            Local-first · Stage 3
           </span>
         </div>
       </aside>

@@ -38,7 +38,7 @@ export function CommandCenterPage() {
       <header className="page-header">
         <div className="page-header__top">
           <span className="eyebrow">MOD-01 · Production Desk</span>
-          <span className="badge badge--brass">Stage 2 · Data Safety</span>
+          <span className="badge badge--brass">Stage 3 · Idea Vault</span>
         </div>
         <h1 className="display-title">Command Center</h1>
         <p className="page-header__desc">

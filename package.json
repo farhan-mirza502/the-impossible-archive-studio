@@ -10,7 +10,9 @@
     "test:schemas": "node --test tests/schemas.test.mjs",
     "test:backup": "node --test tests/backupFormat.test.mjs",
     "test:idb": "node tests/stage2-indexeddb.mjs",
-    "test": "npm run test:schemas && npm run test:backup && npm run test:idb",
+    "test:ideas": "node --test tests/ideasService.test.mjs",
+    "test:ideas:idb": "node tests/stage3-ideas-indexeddb.mjs",
+    "test": "npm run test:schemas && npm run test:backup && npm run test:idb && npm run test:ideas && npm run test:ideas:idb",
     "preview": "vite preview"
   },
   "dependencies": {
