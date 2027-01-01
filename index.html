@@ -20,6 +20,148 @@
   </head>
   <body>
     <div id="root"></div>
+    <noscript>
+      <div
+        style="
+          min-height: 100vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 24px 16px;
+          background: #151515;
+          color: #e7e0d3;
+          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        "
+      >
+        <div
+          style="
+            width: 100%;
+            max-width: 480px;
+            padding: 24px;
+            border: 1px solid rgba(231, 224, 211, 0.16);
+            background: #1c1c1b;
+          "
+        >
+          <p style="margin: 0 0 8px; font-size: 11px; letter-spacing: 0.14em; color: #b08a55">
+            TIA STUDIO — RECOVERY
+          </p>
+          <h1 style="margin: 0 0 12px; font-size: 22px; font-weight: 500; color: #e7e0d3">
+            JavaScript is required
+          </h1>
+          <p style="margin: 0; font-size: 14px; line-height: 1.55; color: rgba(231, 224, 211, 0.72)">
+            Enable JavaScript in your browser to open THE IMPOSSIBLE ARCHIVE STUDIO. Your local
+            archive data has not been changed.
+          </p>
+        </div>
+      </div>
+    </noscript>
+    <script>
+      (function () {
+        var root = document.getElementById('root');
+        if (!root) return;
+        var shown = false;
+
+        function hasAppMounted() {
+          return root.childNodes.length > 0 && !shown;
+        }
+
+        function showRecovery(reason) {
+          if (shown || hasAppMounted()) return;
+          shown = true;
+
+          var wrap = document.createElement('main');
+          wrap.setAttribute('role', 'alert');
+          wrap.style.cssText =
+            'min-height:100vh;min-height:100dvh;display:flex;align-items:center;' +
+            'justify-content:center;padding:24px 16px;background:#151515;color:#e7e0d3;' +
+            "font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;" +
+            'box-sizing:border-box;';
+
+          var card = document.createElement('div');
+          card.style.cssText =
+            'width:100%;max-width:480px;padding:24px;background:#1c1c1b;' +
+            'border:1px solid rgba(179,107,94,0.38);box-sizing:border-box;';
+
+          var eyebrow = document.createElement('p');
+          eyebrow.textContent = 'TIA STUDIO — RECOVERY';
+          eyebrow.style.cssText =
+            'margin:0 0 8px;font-size:11px;letter-spacing:0.14em;color:#b08a55;' +
+            "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+
+          var title = document.createElement('h1');
+          title.textContent = 'The studio could not finish loading';
+          title.style.cssText =
+            'margin:0 0 12px;font-size:22px;line-height:1.25;font-weight:500;color:#e7e0d3;';
+
+          var desc = document.createElement('p');
+          desc.textContent =
+            'A cached version of the app may be out of date with the latest deployment. ' +
+            'Your local archive data stored in IndexedDB has not been changed.';
+          desc.style.cssText =
+            'margin:0 0 12px;font-size:14px;line-height:1.55;color:rgba(231,224,211,0.72);';
+
+          var detail = document.createElement('p');
+          detail.textContent = reason;
+          detail.style.cssText =
+            'margin:0 0 20px;font-size:12px;line-height:1.45;color:#737b83;' +
+            'word-break:break-word;font-family:ui-monospace,SFMono-Regular,Menlo,monospace;';
+
+          var button = document.createElement('button');
+          button.type = 'button';
+          button.textContent = 'Reload studio';
+          button.style.cssText =
+            'min-height:44px;padding:0 18px;border:1px solid #b08a55;background:#b08a55;' +
+            'color:#151515;font-size:14px;font-weight:600;cursor:pointer;';
+          button.addEventListener('click', function () {
+            window.location.reload();
+          });
+
+          card.appendChild(eyebrow);
+          card.appendChild(title);
+          card.appendChild(desc);
+          card.appendChild(detail);
+          card.appendChild(button);
+          wrap.appendChild(card);
+
+          while (root.firstChild) {
+            root.removeChild(root.firstChild);
+          }
+          root.appendChild(wrap);
+        }
+
+        function isAssetFailure(event) {
+          var target = event && event.target;
+          if (!target || (target.tagName !== 'SCRIPT' && target.tagName !== 'LINK')) {
+            return false;
+          }
+          var url = target.src || target.href || '';
+          return url.indexOf('/assets/') !== -1 || url.indexOf('/src/') !== -1;
+        }
+
+        window.addEventListener(
+          'error',
+          function (event) {
+            if (hasAppMounted()) return;
+            if (isAssetFailure(event)) {
+              showRecovery('A required application asset failed to load.');
+            }
+          },
+          true,
+        );
+
+        window.addEventListener('vite:preloadError', function () {
+          if (!hasAppMounted()) {
+            showRecovery('A required application chunk could not be loaded.');
+          }
+        });
+
+        window.setTimeout(function () {
+          if (!hasAppMounted()) {
+            showRecovery('Initialization timed out before the interface mounted.');
+          }
+        }, 12000);
+      })();
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
