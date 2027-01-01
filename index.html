@@ -17,57 +17,29 @@
     <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
     <link rel="manifest" href="/manifest.webmanifest" />
     <title>TIA STUDIO — The Impossible Archive</title>
-  </head>
-  <body>
-    <div id="root"></div>
-    <noscript>
-      <div
-        style="
-          min-height: 100vh;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 24px 16px;
-          background: #151515;
-          color: #e7e0d3;
-          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
-        "
-      >
-        <div
-          style="
-            width: 100%;
-            max-width: 480px;
-            padding: 24px;
-            border: 1px solid rgba(231, 224, 211, 0.16);
-            background: #1c1c1b;
-          "
-        >
-          <p style="margin: 0 0 8px; font-size: 11px; letter-spacing: 0.14em; color: #b08a55">
-            TIA STUDIO — RECOVERY
-          </p>
-          <h1 style="margin: 0 0 12px; font-size: 22px; font-weight: 500; color: #e7e0d3">
-            JavaScript is required
-          </h1>
-          <p style="margin: 0; font-size: 14px; line-height: 1.55; color: rgba(231, 224, 211, 0.72)">
-            Enable JavaScript in your browser to open THE IMPOSSIBLE ARCHIVE STUDIO. Your local
-            archive data has not been changed.
-          </p>
-        </div>
-      </div>
-    </noscript>
     <script>
       (function () {
-        var root = document.getElementById('root');
-        if (!root) return;
         var shown = false;
+        var pendingReason = null;
 
-        function hasAppMounted() {
-          return root.childNodes.length > 0 && !shown;
+        function getRoot() {
+          return document.getElementById('root');
         }
 
-        function showRecovery(reason) {
+        function hasAppMounted() {
+          var root = getRoot();
+          return Boolean(root && root.childNodes.length > 0 && !shown);
+        }
+
+        function renderRecovery(reason) {
+          var root = getRoot();
+          if (!root) {
+            pendingReason = reason;
+            return;
+          }
           if (shown || hasAppMounted()) return;
           shown = true;
+          pendingReason = null;
 
           var wrap = document.createElement('main');
           wrap.setAttribute('role', 'alert');
@@ -86,7 +58,7 @@
           eyebrow.textContent = 'TIA STUDIO — RECOVERY';
           eyebrow.style.cssText =
             'margin:0 0 8px;font-size:11px;letter-spacing:0.14em;color:#b08a55;' +
-            "font-family:ui-monospace,SFMono-Regular,Menlo,monospace;";
+            'font-family:ui-monospace,SFMono-Regular,Menlo,monospace;';
 
           var title = document.createElement('h1');
           title.textContent = 'The studio could not finish loading';
@@ -129,39 +101,134 @@
           root.appendChild(wrap);
         }
 
-        function isAssetFailure(event) {
-          var target = event && event.target;
-          if (!target || (target.tagName !== 'SCRIPT' && target.tagName !== 'LINK')) {
-            return false;
+        function sanitizeAssetPath(rawUrl) {
+          if (!rawUrl || typeof rawUrl !== 'string') return null;
+          try {
+            var parsed = new URL(rawUrl, window.location.href);
+            if (parsed.origin !== window.location.origin) return null;
+            var pathname = parsed.pathname || '';
+            if (pathname.indexOf('/assets/') !== 0 && pathname.indexOf('/src/') !== 0) {
+              return null;
+            }
+            return pathname.replace(/[^\x20-\x7E]/g, '').slice(0, 160);
+          } catch (_err) {
+            return null;
           }
-          var url = target.src || target.href || '';
-          return url.indexOf('/assets/') !== -1 || url.indexOf('/src/') !== -1;
+        }
+
+        function getFatalAssetDetail(event) {
+          var target = event && event.target;
+          if (!target || typeof target.tagName !== 'string') return null;
+          var tag = target.tagName.toUpperCase();
+
+          if (tag === 'SCRIPT') {
+            var scriptType = String(
+              (target.getAttribute && target.getAttribute('type')) || target.type || '',
+            )
+              .trim()
+              .toLowerCase();
+            if (scriptType !== 'module') return null;
+          } else if (tag === 'LINK') {
+            var relRaw = String(
+              (target.getAttribute && target.getAttribute('rel')) || target.rel || '',
+            )
+              .trim()
+              .toLowerCase();
+            var relTokens = relRaw ? relRaw.split(/\s+/) : [];
+            if (relTokens.indexOf('stylesheet') === -1 || relTokens.indexOf('modulepreload') !== -1) {
+              return null;
+            }
+          } else {
+            return null;
+          }
+
+          var rawUrl =
+            (target.getAttribute && (target.getAttribute('src') || target.getAttribute('href'))) ||
+            target.src ||
+            target.href ||
+            '';
+          var safePath = sanitizeAssetPath(rawUrl);
+          if (!safePath) return null;
+          return tag + ' ' + safePath;
         }
 
         window.addEventListener(
           'error',
           function (event) {
             if (hasAppMounted()) return;
-            if (isAssetFailure(event)) {
-              showRecovery('A required application asset failed to load.');
+            var detail = getFatalAssetDetail(event);
+            if (detail) {
+              renderRecovery('A required application asset failed to load: ' + detail);
             }
           },
           true,
         );
 
-        window.addEventListener('vite:preloadError', function () {
-          if (!hasAppMounted()) {
-            showRecovery('A required application chunk could not be loaded.');
+        window.addEventListener('vite:preloadError', function (event) {
+          if (hasAppMounted()) return;
+          var message = 'A required application chunk could not be loaded.';
+          var payload = event && event.payload;
+          if (payload && typeof payload.message === 'string') {
+            var match = payload.message.match(/\/assets\/[A-Za-z0-9._/-]+/);
+            if (match) {
+              var safePath = match[0].replace(/[^\x20-\x7E]/g, '').slice(0, 160);
+              message = 'A required application chunk could not be loaded: ' + safePath;
+            }
+          }
+          renderRecovery(message);
+        });
+
+        document.addEventListener('DOMContentLoaded', function () {
+          if (pendingReason && !shown && !hasAppMounted()) {
+            renderRecovery(pendingReason);
           }
         });
 
         window.setTimeout(function () {
           if (!hasAppMounted()) {
-            showRecovery('Initialization timed out before the interface mounted.');
+            renderRecovery('Initialization timed out before the interface mounted.');
           }
         }, 12000);
       })();
     </script>
+  </head>
+  <body>
+    <div id="root"></div>
+    <noscript>
+      <div
+        style="
+          min-height: 100vh;
+          display: flex;
+          align-items: center;
+          justify-content: center;
+          padding: 24px 16px;
+          background: #151515;
+          color: #e7e0d3;
+          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+        "
+      >
+        <div
+          style="
+            width: 100%;
+            max-width: 480px;
+            padding: 24px;
+            border: 1px solid rgba(231, 224, 211, 0.16);
+            background: #1c1c1b;
+          "
+        >
+          <p style="margin: 0 0 8px; font-size: 11px; letter-spacing: 0.14em; color: #b08a55">
+            TIA STUDIO — RECOVERY
+          </p>
+          <h1 style="margin: 0 0 12px; font-size: 22px; font-weight: 500; color: #e7e0d3">
+            JavaScript is required
+          </h1>
+          <p style="margin: 0; font-size: 14px; line-height: 1.55; color: rgba(231, 224, 211, 0.72)">
+            Enable JavaScript in your browser to open THE IMPOSSIBLE ARCHIVE STUDIO. Your local
+            archive data has not been changed.
+          </p>
+        </div>
+      </div>
+    </noscript>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>
