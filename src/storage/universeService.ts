@@ -244,12 +244,32 @@ export function validateUniverseDraft(
   const fieldErrors: Record<string, string> = {};
   for (const issue of parsed.error.issues) {
     const key = String(issue.path[0] ?? 'form');
-    if (!fieldErrors[key]) fieldErrors[key] = issue.message;
+    if (fieldErrors[key]) continue;
+    if (key === 'archiveCode') {
+      fieldErrors.archiveCode = 'Archive ID is required (e.g., UNV-001).';
+    } else if (key === 'name') {
+      fieldErrors.name =
+        input.name.trim().length === 0
+          ? 'Universe name is required.'
+          : 'Universe name must be 160 characters or fewer.';
+    } else if (key === 'genre') {
+      fieldErrors.genre = 'Genre must be 80 characters or fewer.';
+    } else if (key === 'subgenre') {
+      fieldErrors.subgenre = 'Subgenre must be 80 characters or fewer.';
+    } else if (key === 'atmosphere') {
+      fieldErrors.atmosphere = 'Atmosphere must be 400 characters or fewer.';
+    } else if (key === 'themes') {
+      fieldErrors.themes = 'Each theme must be 60 characters or fewer.';
+    } else if (key === 'status') {
+      fieldErrors.status = 'Choose a valid universe status (Active or Archived).';
+    } else {
+      fieldErrors[key] = issue.message;
+    }
   }
   return {
     ok: false,
     fieldErrors,
-    message: Object.values(fieldErrors)[0] ?? 'Invalid universe record.',
+    message: Object.values(fieldErrors)[0] ?? 'Please check the highlighted fields.',
   };
 }
 
@@ -898,3 +918,259 @@ export function useUniverseEntries(
   if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
   return { status: 'ready', data: result.data, error: null, retry };
 }
+
+// =============================================================================
+// M1 — Multiple Universe Management helpers & reactive hooks
+// =============================================================================
+
+export type UniverseListSortOption =
+  | 'updated_desc'
+  | 'updated_asc'
+  | 'created_desc'
+  | 'name_asc'
+  | 'code_asc';
+
+export interface UniverseFilterCriteria {
+  search: string;
+  status: 'all' | UniverseStatus;
+  genre: string; // 'all' or specific genre
+  sort: UniverseListSortOption;
+}
+
+export const DEFAULT_UNIVERSE_FILTERS: UniverseFilterCriteria = {
+  search: '',
+  status: 'all',
+  genre: 'all',
+  sort: 'updated_desc',
+};
+
+export interface UniverseLibrarySnapshot {
+  universes: UniverseRecord[];
+  trashedCount: number;
+}
+
+export interface UniverseDetailData {
+  universe: UniverseRecord;
+  linkedEntryCount: number;
+  linkedLinkCount: number;
+  linkedIdeaCount: number;
+}
+
+export function listUniverseGenres(universes: ReadonlyArray<UniverseRecord>): string[] {
+  const byLower = new Map<string, string>();
+  for (const universe of universes) {
+    const trimmed = universe.genre.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!byLower.has(key)) {
+      byLower.set(key, trimmed);
+    }
+  }
+  return Array.from(byLower.values()).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' }),
+  );
+}
+
+/**
+ * Pure, deterministic search / filter / sort pipeline for Universe Library lists.
+ * Always excludes soft-deleted (Trash) universes.
+ */
+export function filterAndSortUniverses(
+  universes: ReadonlyArray<UniverseRecord>,
+  criteria: UniverseFilterCriteria,
+): UniverseRecord[] {
+  const query = criteria.search.trim().toLowerCase();
+  const genreFilter = criteria.genre.trim().toLowerCase();
+
+  const filtered = universes.filter((universe) => {
+    if (universe.deletedAt !== null) return false;
+    if (criteria.status !== 'all' && universe.status !== criteria.status) return false;
+
+    if (genreFilter && genreFilter !== 'all') {
+      if (universe.genre.trim().toLowerCase() !== genreFilter) return false;
+    }
+
+    if (query) {
+      const haystack = [
+        universe.archiveCode,
+        universe.name,
+        universe.description,
+        universe.genre,
+        universe.subgenre,
+        universe.corePremise,
+        universe.atmosphere,
+        universe.identityNotes,
+        ...universe.themes,
+      ]
+        .join('\n')
+        .toLowerCase();
+      if (!haystack.includes(query)) return false;
+    }
+
+    return true;
+  });
+
+  const sorted = [...filtered];
+  sorted.sort((a, b) => {
+    switch (criteria.sort) {
+      case 'updated_asc':
+        return a.updatedAt.localeCompare(b.updatedAt) || a.archiveCode.localeCompare(b.archiveCode);
+      case 'created_desc':
+        return b.createdAt.localeCompare(a.createdAt) || a.archiveCode.localeCompare(b.archiveCode);
+      case 'name_asc':
+        return (
+          a.name.localeCompare(b.name, undefined, { sensitivity: 'base' }) ||
+          a.archiveCode.localeCompare(b.archiveCode)
+        );
+      case 'code_asc':
+        return a.archiveCode.localeCompare(b.archiveCode, undefined, {
+          numeric: true,
+          sensitivity: 'base',
+        });
+      case 'updated_desc':
+      default:
+        return b.updatedAt.localeCompare(a.updatedAt) || a.archiveCode.localeCompare(b.archiveCode);
+    }
+  });
+
+  return sorted;
+}
+
+/**
+ * Reads all stored universes (active + trashed) for collision-safe `UNV-XXX` code generation.
+ */
+export async function listAllUniversesForCodeGen(
+  database: TiaStudioDatabase = db,
+): Promise<UniverseRecord[]> {
+  return database.universes.toArray();
+}
+
+export async function getUniverseById(
+  id: string,
+  database: TiaStudioDatabase = db,
+): Promise<UniverseRecord | null> {
+  const found = await database.universes.get(id);
+  return found ?? null;
+}
+
+/**
+ * Reactive Universe Library hook returning active universes (bounded) and exact
+ * trashed universe count in a single readonly IndexedDB transaction.
+ */
+export function useUniverseLibrarySnapshot(
+  limit = DEFAULT_UNIVERSE_LIST_LIMIT,
+): AsyncState<UniverseLibrarySnapshot> {
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
+  const result = useLiveQuery(
+    async (): Promise<
+      { ok: true; data: UniverseLibrarySnapshot } | { ok: false; error: string }
+    > => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          return { ok: false, error: 'IndexedDB is unavailable in this browser environment.' };
+        }
+        const safeLimit = clampListLimit(limit, DEFAULT_UNIVERSE_LIST_LIMIT);
+        const snapshot = await db.transaction('r', db.universes, async () => {
+          const all = await db.universes.orderBy('updatedAt').reverse().toArray();
+          const active: UniverseRecord[] = [];
+          let trashedCount = 0;
+          for (const row of all) {
+            if (row.deletedAt === null) {
+              if (active.length < safeLimit) active.push(row);
+            } else {
+              trashedCount += 1;
+            }
+          }
+          return { universes: active, trashedCount };
+        });
+        return { ok: true, data: snapshot };
+      } catch (err) {
+        return { ok: false, error: formatStorageError(err) };
+      }
+    },
+    [limit, attempt],
+  );
+
+  if (result === undefined) return { status: 'loading', data: null, error: null, retry };
+  if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
+  return { status: 'ready', data: result.data, error: null, retry };
+}
+
+/**
+ * Reactive Universe Detail hook returning the stored universe record alongside
+ * read-only active linked record counts via indexed queries in one readonly transaction.
+ */
+export function useUniverseDetail(id: string | undefined): AsyncState<UniverseDetailData | null> {
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
+  const result = useLiveQuery(
+    async (): Promise<
+      { ok: true; data: UniverseDetailData | null } | { ok: false; error: string }
+    > => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          return { ok: false, error: 'IndexedDB is unavailable in this browser environment.' };
+        }
+        if (!id) {
+          return { ok: true, data: null };
+        }
+        const data = await db.transaction(
+          'r',
+          [db.universes, db.universeEntries, db.universeLinks, db.ideas],
+          async () => {
+            const universe = await db.universes.get(id);
+            if (!universe) return null;
+
+            const [linkedEntryCount, outgoingLinks, incomingLinks, linkedIdeaCount] =
+              await Promise.all([
+                db.universeEntries
+                  .where('universeId')
+                  .equals(id)
+                  .filter((r) => r.deletedAt === null)
+                  .count(),
+                db.universeLinks
+                  .where('universeId')
+                  .equals(id)
+                  .filter((r) => r.deletedAt === null)
+                  .primaryKeys(),
+                db.universeLinks
+                  .where('targetUniverseId')
+                  .equals(id)
+                  .filter((r) => r.deletedAt === null)
+                  .primaryKeys(),
+                db.ideas
+                  .where('universeId')
+                  .equals(id)
+                  .filter((r) => r.deletedAt === null)
+                  .count(),
+              ]);
+
+            const uniqueLinkIds = new Set<string>([
+              ...outgoingLinks.map(String),
+              ...incomingLinks.map(String),
+            ]);
+
+            return {
+              universe,
+              linkedEntryCount,
+              linkedLinkCount: uniqueLinkIds.size,
+              linkedIdeaCount,
+            };
+          },
+        );
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: formatStorageError(err) };
+      }
+    },
+    [id, attempt],
+  );
+
+  if (result === undefined) return { status: 'loading', data: null, error: null, retry };
+  if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
+  return { status: 'ready', data: result.data, error: null, retry };
+}
+

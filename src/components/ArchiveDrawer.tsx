@@ -121,7 +121,9 @@ export function ArchiveDrawer({ open, onClose }: ArchiveDrawerProps) {
             <span className="meta-label">Reference, Media &amp; Distribution</span>
             <nav className="drawer-grid" aria-label="Secondary studio modules">
               {creativeModules.map((mod) => {
-                const isActive = location.pathname === mod.route;
+                const isActive =
+                  location.pathname === mod.route ||
+                  (mod.id === 'bible' && location.pathname.startsWith('/bible/'));
                 return (
                   <Link
                     key={mod.id}
