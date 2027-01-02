@@ -399,13 +399,14 @@ async function main() {
     const detailText = await evalAsync(`document.body.innerText`);
     const unvCountAfterDouble = await evalAsync(`new Promise((res) => { const r = indexedDB.open('tia_studio_archive_v1'); r.onsuccess = () => { const d = r.result; const c = d.transaction('universes', 'readonly').objectStore('universes').count(); c.onsuccess = () => { const v = c.result; d.close(); res(v); }; }; })`);
     uiCheck(
-      'Create saves once even on rapid double-click and shows metadata & M2+ placeholders',
+      'Create saves once even on rapid double-click and shows metadata & upcoming M3+ workbenches',
       unvCountAfterDouble === 1 &&
         detailText.includes('Obsidian Atlas') &&
         detailText.includes('Every map redraws itself at dawn.') &&
         /memory/i.test(detailText) &&
-        detailText.includes('UPCOMING IN M2+'),
-      `count=${unvCountAfterDouble} path=${createdPath} hasPremise=${detailText.includes('Every map redraws itself at dawn.')} hasMemory=${/memory/i.test(detailText)} hasM2=${detailText.includes('UPCOMING IN M2+')}`,
+        /Browse Entries/i.test(detailText) &&
+        detailText.includes('M3+'),
+      `count=${unvCountAfterDouble} path=${createdPath} hasPremise=${detailText.includes('Every map redraws itself at dawn.')} hasMemory=${/memory/i.test(detailText)} hasBrowse=${/Browse Entries/i.test(detailText)} hasM3=${detailText.includes('M3+')}`,
     );
 
     // Edit universe + unsaved changes guard

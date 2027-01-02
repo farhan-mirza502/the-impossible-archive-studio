@@ -316,12 +316,42 @@ export function validateUniverseEntryDraft(
   const fieldErrors: Record<string, string> = {};
   for (const issue of parsed.error.issues) {
     const key = String(issue.path[0] ?? 'form');
-    if (!fieldErrors[key]) fieldErrors[key] = issue.message;
+    if (fieldErrors[key]) continue;
+    if (key === 'universeId') {
+      fieldErrors.universeId = 'A valid parent universe is required.';
+    } else if (key === 'archiveCode') {
+      fieldErrors.archiveCode = 'Archive ID is required (e.g., WRL-001, LOC-001).';
+    } else if (key === 'title') {
+      fieldErrors.title =
+        input.title.trim().length === 0
+          ? 'Entry title is required.'
+          : 'Entry title must be 160 characters or fewer.';
+    } else if (key === 'category') {
+      fieldErrors.category = 'Choose a valid entry category.';
+    } else if (key === 'subtype') {
+      fieldErrors.subtype = 'Subtype must be 60 characters or fewer.';
+    } else if (key === 'eraOrDate') {
+      fieldErrors.eraOrDate = 'Era / date label must be 80 characters or fewer.';
+    } else if (key === 'chronologySortKey') {
+      fieldErrors.chronologySortKey = 'Chronology sort key must be a finite number (or left blank).';
+    } else if (key === 'canonStatus') {
+      fieldErrors.canonStatus = 'Choose a valid canon status.';
+    } else if (key === 'approvalStatus') {
+      fieldErrors.approvalStatus = 'Choose a valid editorial approval status.';
+    } else if (key === 'continuityKind') {
+      fieldErrors.continuityKind = 'Choose a valid continuity classification.';
+    } else if (key === 'resolutionStatus') {
+      fieldErrors.resolutionStatus = 'Choose a valid resolution status.';
+    } else if (key === 'tags') {
+      fieldErrors.tags = 'Each tag must be 60 characters or fewer.';
+    } else {
+      fieldErrors[key] = issue.message;
+    }
   }
   return {
     ok: false,
     fieldErrors,
-    message: Object.values(fieldErrors)[0] ?? 'Invalid universe entry record.',
+    message: Object.values(fieldErrors)[0] ?? 'Please check the highlighted fields.',
   };
 }
 
@@ -1173,4 +1203,293 @@ export function useUniverseDetail(id: string | undefined): AsyncState<UniverseDe
   if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
   return { status: 'ready', data: result.data, error: null, retry };
 }
+
+// =============================================================================
+// M2 — Universe Entry Management helpers & reactive hooks
+// =============================================================================
+
+export const UNIVERSE_ENTRIES_PAGE_SIZE = 100;
+
+export interface UniverseEntriesSnapshot {
+  universe: UniverseRecord | null;
+  entries: UniverseEntryRecord[];
+  totalActiveCount: number;
+  trashedCount: number;
+  canonCount: number;
+  provisionalCount: number;
+  unresolvedCount: number;
+  openContinuityCount: number;
+}
+
+export interface RelatedEntrySummary {
+  id: string;
+  archiveCode: string;
+  title: string;
+  category: UniverseEntryCategory;
+  canonStatus: CanonStatus;
+  deletedAt: string | null;
+}
+
+export interface UniverseEntryDetailData {
+  universe: UniverseRecord | null;
+  entry: UniverseEntryRecord | null;
+  parentEntry: RelatedEntrySummary | null;
+  supersededByEntry: RelatedEntrySummary | null;
+  outgoingLinks: UniverseLinkRecord[];
+  incomingLinks: UniverseLinkRecord[];
+  continuityWarnings: ContinuityWarning[];
+}
+
+function summarizeEntry(row: UniverseEntryRecord | undefined): RelatedEntrySummary | null {
+  if (!row) return null;
+  return {
+    id: row.id,
+    archiveCode: row.archiveCode,
+    title: row.title,
+    category: row.category,
+    canonStatus: row.canonStatus,
+    deletedAt: row.deletedAt,
+  };
+}
+
+function uniqueSortedCaseInsensitive(values: ReadonlyArray<string>): string[] {
+  const byLower = new Map<string, string>();
+  for (const raw of values) {
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (!byLower.has(key)) {
+      byLower.set(key, trimmed);
+    }
+  }
+  return Array.from(byLower.values()).sort((a, b) =>
+    a.localeCompare(b, undefined, { sensitivity: 'base' }),
+  );
+}
+
+export function listUniverseEntryTags(entries: ReadonlyArray<UniverseEntryRecord>): string[] {
+  const tags: string[] = [];
+  for (const entry of entries) {
+    if (entry.deletedAt !== null) continue;
+    for (const tag of entry.tags) tags.push(tag);
+  }
+  return uniqueSortedCaseInsensitive(tags);
+}
+
+export function listUniverseEntrySubtypes(entries: ReadonlyArray<UniverseEntryRecord>): string[] {
+  return uniqueSortedCaseInsensitive(
+    entries.filter((e) => e.deletedAt === null).map((e) => e.subtype),
+  );
+}
+
+/**
+ * Reads all stored universe entries (active + trashed across all universes)
+ * for collision-safe category-prefixed archive code generation.
+ */
+export async function listAllUniverseEntriesForCodeGen(
+  database: TiaStudioDatabase = db,
+): Promise<UniverseEntryRecord[]> {
+  return database.universeEntries.toArray();
+}
+
+export async function getUniverseEntryById(
+  id: string,
+  database: TiaStudioDatabase = db,
+): Promise<UniverseEntryRecord | null> {
+  const found = await database.universeEntries.get(id);
+  return found ?? null;
+}
+
+/**
+ * Reactive snapshot of ALL entries scoped strictly to one universe inside a
+ * single readonly transaction. Returning all active entries for the universe
+ * lets search, filters, sorting, and counts remain exact even past 100 entries,
+ * while the directory UI paginates rendering in 100-item increments.
+ */
+export function useUniverseEntriesSnapshot(
+  universeId: string | undefined,
+): AsyncState<UniverseEntriesSnapshot> {
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
+  const result = useLiveQuery(
+    async (): Promise<
+      { ok: true; data: UniverseEntriesSnapshot } | { ok: false; error: string }
+    > => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          return { ok: false, error: 'IndexedDB is unavailable in this browser environment.' };
+        }
+        if (!universeId) {
+          return {
+            ok: true,
+            data: {
+              universe: null,
+              entries: [],
+              totalActiveCount: 0,
+              trashedCount: 0,
+              canonCount: 0,
+              provisionalCount: 0,
+              unresolvedCount: 0,
+              openContinuityCount: 0,
+            },
+          };
+        }
+        const data = await db.transaction('r', [db.universes, db.universeEntries], async () => {
+          const [universe, allRows] = await Promise.all([
+            db.universes.get(universeId),
+            db.universeEntries.where('universeId').equals(universeId).toArray(),
+          ]);
+
+          const entries: UniverseEntryRecord[] = [];
+          let trashedCount = 0;
+          let canonCount = 0;
+          let provisionalCount = 0;
+          let unresolvedCount = 0;
+          let openContinuityCount = 0;
+
+          for (const row of allRows) {
+            if (row.deletedAt !== null) {
+              trashedCount += 1;
+              continue;
+            }
+            entries.push(row);
+            if (row.canonStatus === 'confirmed_canon') canonCount += 1;
+            else if (row.canonStatus === 'provisional') provisionalCount += 1;
+            else if (row.canonStatus === 'unresolved') unresolvedCount += 1;
+            if (
+              row.category === 'continuity' &&
+              row.continuityKind === 'potential_contradiction' &&
+              row.resolutionStatus === 'open'
+            ) {
+              openContinuityCount += 1;
+            }
+          }
+
+          return {
+            universe: universe ?? null,
+            entries,
+            totalActiveCount: entries.length,
+            trashedCount,
+            canonCount,
+            provisionalCount,
+            unresolvedCount,
+            openContinuityCount,
+          };
+        });
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: formatStorageError(err) };
+      }
+    },
+    [universeId, attempt],
+  );
+
+  if (result === undefined) return { status: 'loading', data: null, error: null, retry };
+  if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
+  return { status: 'ready', data: result.data, error: null, retry };
+}
+
+/**
+ * Reactive detail loader for a single universe entry, returning read-only
+ * parent/superseding summaries, indexed relationships, and deterministic
+ * continuity warnings scoped to this entry.
+ */
+export function useUniverseEntryDetail(
+  universeId: string | undefined,
+  entryId: string | undefined,
+): AsyncState<UniverseEntryDetailData> {
+  const [attempt, setAttempt] = useState(0);
+  const retry = useCallback(() => setAttempt((n) => n + 1), []);
+
+  const result = useLiveQuery(
+    async (): Promise<
+      { ok: true; data: UniverseEntryDetailData } | { ok: false; error: string }
+    > => {
+      try {
+        if (typeof indexedDB === 'undefined') {
+          return { ok: false, error: 'IndexedDB is unavailable in this browser environment.' };
+        }
+        if (!universeId || !entryId) {
+          return {
+            ok: true,
+            data: {
+              universe: null,
+              entry: null,
+              parentEntry: null,
+              supersededByEntry: null,
+              outgoingLinks: [],
+              incomingLinks: [],
+              continuityWarnings: [],
+            },
+          };
+        }
+
+        const data = await db.transaction(
+          'r',
+          [db.universes, db.universeEntries, db.universeLinks],
+          async () => {
+            const [universe, universeEntries, outgoingLinks, incomingLinks] = await Promise.all([
+              db.universes.get(universeId),
+              db.universeEntries.where('universeId').equals(universeId).toArray(),
+              db.universeLinks
+                .where('[sourceEntityType+sourceId]')
+                .equals(['universe_entry', entryId])
+                .filter((r) => r.deletedAt === null)
+                .toArray(),
+              db.universeLinks
+                .where('[targetEntityType+targetId]')
+                .equals(['universe_entry', entryId])
+                .filter((r) => r.deletedAt === null)
+                .toArray(),
+            ]);
+
+            const entryById = new Map(universeEntries.map((r) => [r.id, r]));
+            const entry = entryById.get(entryId) ?? null;
+            if (!entry) {
+              return {
+                universe: universe ?? null,
+                entry: null,
+                parentEntry: null,
+                supersededByEntry: null,
+                outgoingLinks: [],
+                incomingLinks: [],
+                continuityWarnings: [],
+              };
+            }
+
+            const relevantLinks = [...outgoingLinks, ...incomingLinks];
+            const warnings =
+              entry.deletedAt === null
+                ? computeUniverseContinuityWarnings(universeId, universeEntries, relevantLinks).filter(
+                    (w) => w.entryIds.includes(entry.id),
+                  )
+                : [];
+
+            return {
+              universe: universe ?? null,
+              entry,
+              parentEntry: entry.parentEntryId ? summarizeEntry(entryById.get(entry.parentEntryId)) : null,
+              supersededByEntry: entry.supersededByEntryId
+                ? summarizeEntry(entryById.get(entry.supersededByEntryId))
+                : null,
+              outgoingLinks,
+              incomingLinks,
+              continuityWarnings: warnings,
+            };
+          },
+        );
+        return { ok: true, data };
+      } catch (err) {
+        return { ok: false, error: formatStorageError(err) };
+      }
+    },
+    [universeId, entryId, attempt],
+  );
+
+  if (result === undefined) return { status: 'loading', data: null, error: null, retry };
+  if (!result.ok) return { status: 'error', data: null, error: result.error, retry };
+  return { status: 'ready', data: result.data, error: null, retry };
+}
+
 

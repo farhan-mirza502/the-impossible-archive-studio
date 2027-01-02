@@ -669,7 +669,7 @@ export async function softDeleteRecord(
 }
 
 /**
- * Lists all soft-deleted (Trash) records across the 9 entity stores with
+ * Lists all soft-deleted (Trash) records across the 11 entity stores with
  * outgoing restore-blocking relationship issues AND incoming active dependents
  * that block permanent deletion.
  */

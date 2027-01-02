@@ -8,6 +8,7 @@ import {
   CheckCircle2,
   Edit3,
   History,
+  Plus,
   RotateCcw,
   Trash2,
 } from 'lucide-react';
@@ -370,51 +371,68 @@ export function UniverseDetailPage() {
             </section>
           ) : null}
 
-          {/* Read-only placeholders for future Stage 4 M2+ sections */}
-          <section className="panel stack-sm" aria-labelledby="universe-future-sections-heading">
+          {/* Active M2 Universe Entries + upcoming M3+ sections */}
+          <section className="panel stack-md" aria-labelledby="universe-future-sections-heading">
             <div className="section-header" style={{ marginBottom: 0 }}>
               <h2 id="universe-future-sections-heading" className="section-heading">
-                Worldbuilding Sections
+                Universe Entries
               </h2>
-              <span className="section-header__meta">UPCOMING IN M2+</span>
+              <span className="section-header__meta">
+                {linkedEntryCount} ACTIVE
+              </span>
             </div>
             <p className="body-muted">
-              Detailed entry editors, timelines, relationships, and continuity management arrive in
-              later Stage 4 milestones. Existing linked records are protected automatically from
-              accidental Trash removal.
+              Browse, search, filter, and edit all nine worldbuilding categories — canon facts,
+              rules, locations, organizations, timeline events, lore, symbols, mythology, and
+              continuity notes.
             </p>
-            <div>
-              <div className="kv-row">
-                <span className="kv-row__key">Universe Entries</span>
-                <span className="kv-row__val font-mono">
-                  {linkedEntryCount} active (M2+)
-                </span>
+            <div className="card-actions" style={{ paddingTop: 0 }}>
+              <Link
+                id="btn-browse-entries"
+                to={`/bible/${universe.id}/entries`}
+                className="btn btn--primary"
+              >
+                <BookOpen size={15} aria-hidden="true" />
+                Browse Entries ({linkedEntryCount})
+              </Link>
+              {!universe.deletedAt ? (
+                <Link
+                  id="btn-detail-new-entry"
+                  to={`/bible/${universe.id}/entries/new`}
+                  className="btn btn--secondary"
+                >
+                  <Plus size={15} aria-hidden="true" />
+                  New Entry
+                </Link>
+              ) : null}
+            </div>
+
+            <hr className="rule" />
+
+            <div className="stack-sm">
+              <div className="section-header" style={{ marginBottom: 0 }}>
+                <span className="meta-label">Upcoming Workbenches</span>
+                <span className="section-header__meta">M3+</span>
               </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Relationships</span>
-                <span className="kv-row__val font-mono">
-                  {linkedLinkCount} active (M2+)
-                </span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Linked Ideas</span>
-                <span className="kv-row__val font-mono">{linkedIdeaCount} active</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Rules &amp; Locations</span>
-                <span className="kv-row__val">Planned</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Organizations &amp; Factions</span>
-                <span className="kv-row__val">Planned</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Historical Timeline</span>
-                <span className="kv-row__val">Planned</span>
-              </div>
-              <div className="kv-row">
-                <span className="kv-row__key">Canon &amp; Continuity</span>
-                <span className="kv-row__val">Planned</span>
+              <div>
+                <div className="kv-row">
+                  <span className="kv-row__key">Relationships Editor</span>
+                  <span className="kv-row__val font-mono">
+                    {linkedLinkCount} active (M3+)
+                  </span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-row__key">Linked Ideas</span>
+                  <span className="kv-row__val font-mono">{linkedIdeaCount} active</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-row__key">Timeline Workbench</span>
+                  <span className="kv-row__val">Upcoming</span>
+                </div>
+                <div className="kv-row">
+                  <span className="kv-row__key">Continuity Resolution</span>
+                  <span className="kv-row__val">Upcoming</span>
+                </div>
               </div>
             </div>
           </section>

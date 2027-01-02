@@ -2,6 +2,9 @@ import { BrowserRouter, Route, Routes } from 'react-router-dom';
 import { ErrorBoundary } from '@/components/ErrorBoundary';
 import { UniverseDetailPage } from '@/features/bible/UniverseDetailPage';
 import { UniverseEditorPage } from '@/features/bible/UniverseEditorPage';
+import { UniverseEntriesPage } from '@/features/bible/UniverseEntriesPage';
+import { UniverseEntryDetailPage } from '@/features/bible/UniverseEntryDetailPage';
+import { UniverseEntryEditorPage } from '@/features/bible/UniverseEntryEditorPage';
 import { UniverseLibraryPage } from '@/features/bible/UniverseLibraryPage';
 import { CommandCenterPage } from '@/features/command/CommandCenterPage';
 import { IdeaDetailPage } from '@/features/ideas/IdeaDetailPage';
@@ -29,6 +32,19 @@ export function App() {
             <Route path="/bible/new" element={<UniverseEditorPage mode="create" />} />
             <Route path="/bible/:id" element={<UniverseDetailPage />} />
             <Route path="/bible/:id/edit" element={<UniverseEditorPage mode="edit" />} />
+            <Route path="/bible/:universeId/entries" element={<UniverseEntriesPage />} />
+            <Route
+              path="/bible/:universeId/entries/new"
+              element={<UniverseEntryEditorPage mode="create" />}
+            />
+            <Route
+              path="/bible/:universeId/entries/:entryId"
+              element={<UniverseEntryDetailPage />}
+            />
+            <Route
+              path="/bible/:universeId/entries/:entryId/edit"
+              element={<UniverseEntryEditorPage mode="edit" />}
+            />
             <Route path="/characters" element={<ModulePlaceholderPage moduleId="characters" />} />
             <Route path="/scripts" element={<ModulePlaceholderPage moduleId="scripts" />} />
             <Route path="/episodes" element={<ModulePlaceholderPage moduleId="episodes" />} />
