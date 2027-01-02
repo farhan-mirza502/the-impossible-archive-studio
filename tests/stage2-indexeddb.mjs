@@ -313,7 +313,7 @@ async function main() {
         check('exportBackupEnvelope is strictly read-only (does NOT write lastBackupAt)',
           emptyExp.envelope.totalRecords === 0 &&
           emptyExp.envelope.integrity.algorithm === 'SHA-256' &&
-          Object.keys(emptyExp.envelope.stores).length === 12 &&
+          Object.keys(emptyExp.envelope.stores).length === 14 &&
           /^[a-f0-9]{64}$/.test(emptyExp.databaseSnapshotDigest) &&
           metaAfterReadOnlyExport === undefined
         );
@@ -414,7 +414,7 @@ async function main() {
           createdAt: now, updatedAt: now, deletedAt: null, revision: 1,
         });
 
-        // 5. Complete export -> validate -> restore into FRESH database (verify ALL 12 stores!)
+        // 5. Complete export -> validate -> restore into FRESH database (verify ALL 14 stores!)
         const fullExp = await T.exportBackupEnvelope(T.db, { exportedAt: '2026-12-31T14:00:00.000Z' });
         const origCounts = fullExp.envelope.storeCounts;
 
@@ -655,7 +655,7 @@ async function main() {
           (await T.db.revisions.count()) >= revCountBeforeReplace
         );
 
-        // 10. FULL 12-STORE TRANSACTION ROLLBACK TESTS (merge_overwrite + replace_all)
+        // 10. FULL 14-STORE TRANSACTION ROLLBACK TESTS (merge_overwrite + replace_all)
         const beforeOverwriteAll = await snapshotAllStores();
         const modStores = structuredClone(fullExp.envelope.stores);
         modStores.ideas[0].title = 'SHOULD ROLLBACK OVERWRITE';
@@ -674,7 +674,7 @@ async function main() {
         const afterOverwriteAll = await snapshotAllStores();
         check('merge_overwrite simulated failure threw error', owRollbackThrew);
         for (const storeName of T.ALL_STORE_NAMES) {
-          check('12-store rollback (merge_overwrite) intact for ' + storeName,
+          check('14-store rollback (merge_overwrite) intact for ' + storeName,
             T.canonicalizeJson(beforeOverwriteAll[storeName]) === T.canonicalizeJson(afterOverwriteAll[storeName])
           );
         }
@@ -694,13 +694,13 @@ async function main() {
         const afterReplaceAll = await snapshotAllStores();
         check('replace_all simulated failure threw error', repRollbackThrew);
         for (const storeName of T.ALL_STORE_NAMES) {
-          check('12-store rollback (replace_all) intact for ' + storeName,
+          check('14-store rollback (replace_all) intact for ' + storeName,
             T.canonicalizeJson(beforeReplaceAll[storeName]) === T.canonicalizeJson(afterReplaceAll[storeName])
           );
         }
 
         // 11. Safe deletion blocking & Trash relationship recovery
-        // 11a. softDeleteRecord BLOCKED when active dependent records reference target (all 12 stores unchanged)
+        // 11a. softDeleteRecord BLOCKED when active dependent records reference target (all 14 stores unchanged)
         const beforeSoftDelBlocked = await snapshotAllStores();
         let softDelBlockedErr = null;
         try {
@@ -714,7 +714,7 @@ async function main() {
           T.canonicalizeJson(beforeSoftDelBlocked) === T.canonicalizeJson(afterSoftDelBlocked)
         );
 
-        // 11b. softDeleteRecord rollback check on leaf record (all 12 stores unchanged)
+        // 11b. softDeleteRecord rollback check on leaf record (all 14 stores unchanged)
         const beforeSoftDelRb = await snapshotAllStores();
         let softDelRbThrew = false;
         try {
@@ -723,7 +723,7 @@ async function main() {
         const afterSoftDelRb = await snapshotAllStores();
         check('softDeleteRecord simulated failure threw error', softDelRbThrew);
         for (const storeName of T.ALL_STORE_NAMES) {
-          check('12-store rollback (softDeleteRecord) intact for ' + storeName,
+          check('14-store rollback (softDeleteRecord) intact for ' + storeName,
             T.canonicalizeJson(beforeSoftDelRb[storeName]) === T.canonicalizeJson(afterSoftDelRb[storeName])
           );
         }
@@ -887,7 +887,7 @@ async function main() {
           }, { _injectErrorBeforeCommit: true });
         } catch { saveRbThrew = true; }
         const afterSaveChecks = await snapshotAllStores();
-        check('saveRecord failed checks & simulated rollback leave ALL 12 stores unchanged',
+        check('saveRecord failed checks & simulated rollback leave ALL 14 stores unchanged',
           saveRbThrew && T.canonicalizeJson(beforeSaveChecks) === T.canonicalizeJson(afterSaveChecks)
         );
 
@@ -904,7 +904,7 @@ async function main() {
         let revMissingBlocked = false;
         try { await T.restoreRevision('rev-missing-ref', { confirmed: true }); }
         catch (err) { revMissingBlocked = String(err?.message || '').includes('missing reference'); }
-        check('restoreRevision BLOCKED missing reference with ALL 12 stores unchanged',
+        check('restoreRevision BLOCKED missing reference with ALL 14 stores unchanged',
           revMissingBlocked && T.canonicalizeJson(beforeRevMissing) === T.canonicalizeJson(await snapshotAllStores())
         );
 
@@ -920,7 +920,7 @@ async function main() {
         let revTrashedBlocked = false;
         try { await T.restoreRevision('rev-trashed-ref', { confirmed: true }); }
         catch (err) { revTrashedBlocked = String(err?.message || '').includes('trashed reference'); }
-        check('restoreRevision BLOCKED trashed reference with ALL 12 stores unchanged',
+        check('restoreRevision BLOCKED trashed reference with ALL 14 stores unchanged',
           revTrashedBlocked && T.canonicalizeJson(beforeRevTrashed) === T.canonicalizeJson(await snapshotAllStores())
         );
 
@@ -938,11 +938,11 @@ async function main() {
         let revCodeBlocked = false;
         try { await T.restoreRevision('rev-code-collision', { confirmed: true }); }
         catch (err) { revCodeBlocked = String(err?.message || '').includes('Duplicate active archive code'); }
-        check('restoreRevision BLOCKED duplicate active archiveCode with ALL 12 stores unchanged',
+        check('restoreRevision BLOCKED duplicate active archiveCode with ALL 14 stores unchanged',
           revCodeBlocked && T.canonicalizeJson(beforeRevCode) === T.canonicalizeJson(await snapshotAllStores())
         );
 
-        // Valid revision restore rollback test across ALL 12 stores
+        // Valid revision restore rollback test across ALL 14 stores
         const revValidId = (await T.listRevisions({ entityType: 'idea', entityId: 'idea-1' }))[0].id;
         const beforeRevRb = await snapshotAllStores();
         let revRbThrew = false;
@@ -952,7 +952,7 @@ async function main() {
         const afterRevRb = await snapshotAllStores();
         check('restoreRevision simulated failure threw error', revRbThrew);
         for (const storeName of T.ALL_STORE_NAMES) {
-          check('12-store rollback (restoreRevision) intact for ' + storeName,
+          check('14-store rollback (restoreRevision) intact for ' + storeName,
             T.canonicalizeJson(beforeRevRb[storeName]) === T.canonicalizeJson(afterRevRb[storeName])
           );
         }
@@ -1005,7 +1005,7 @@ async function main() {
         let permDepBlocked = null;
         try { await T.permanentlyDeleteRecord('idea', 'idea-1', { confirmed: true }); }
         catch (err) { permDepBlocked = err; }
-        check('permanentlyDeleteRecord BLOCKED when active ep-1 references idea-1 (all 12 stores unchanged)',
+        check('permanentlyDeleteRecord BLOCKED when active ep-1 references idea-1 (all 14 stores unchanged)',
           permDepBlocked?.name === 'DependentRecordsError' &&
           T.canonicalizeJson(beforePermBlocked) === T.canonicalizeJson(await snapshotAllStores())
         );
@@ -1033,7 +1033,7 @@ async function main() {
         try {
           await T.permanentlyDeleteRecord('idea', 'idea-collision', { confirmed: true, _injectErrorBeforeCommit: true });
         } catch { permRbThrew = true; }
-        check('permanentlyDeleteRecord simulated failure rolls back ALL 12 stores',
+        check('permanentlyDeleteRecord simulated failure rolls back ALL 14 stores',
           permRbThrew && T.canonicalizeJson(beforePermRb) === T.canonicalizeJson(await snapshotAllStores())
         );
 
@@ -1053,7 +1053,7 @@ async function main() {
           softAfterPermActs.length === 1
         );
 
-        // Empty Trash rollback test across ALL 12 stores, then real Empty Trash
+        // Empty Trash rollback test across ALL 14 stores, then real Empty Trash
         const beforeEmptyRb = await snapshotAllStores();
         let emptyRbThrew = false;
         try {
@@ -1062,7 +1062,7 @@ async function main() {
         const afterEmptyRb = await snapshotAllStores();
         check('emptyTrash simulated failure threw error', emptyRbThrew);
         for (const storeName of T.ALL_STORE_NAMES) {
-          check('12-store rollback (emptyTrash) intact for ' + storeName,
+          check('14-store rollback (emptyTrash) intact for ' + storeName,
             T.canonicalizeJson(beforeEmptyRb[storeName]) === T.canonicalizeJson(afterEmptyRb[storeName])
           );
         }

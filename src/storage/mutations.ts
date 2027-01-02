@@ -1,7 +1,14 @@
-import type { ActivityEventRecord, EntityType, RevisionSnapshotRecord } from '@/domain/schemas';
+import {
+  legacyUniverseEntryV1Schema,
+  type ActivityEventRecord,
+  type EntityType,
+  type RevisionSnapshotRecord,
+  type UniverseEntryRecord,
+} from '@/domain/schemas';
 import {
   checkDuplicateArchiveCodes,
   checkRelationshipIntegrity,
+  checkUniverseStructuralIntegrity,
   validateRecordSafety,
   type BackupStoresData,
   type RelationshipIssue,
@@ -123,9 +130,15 @@ function getMutationTables(database: TiaStudioDatabase) {
 async function readAllEntityStores(
   database: TiaStudioDatabase,
 ): Promise<Partial<BackupStoresData>> {
+  const entries = await Promise.all(
+    ENTITY_STORE_NAMES.map(async (name) => {
+      const rows = (await database.table(name).toArray()) as Record<string, unknown>[];
+      return [name, rows] as const;
+    }),
+  );
   const snap = {} as Partial<BackupStoresData>;
-  for (const name of ENTITY_STORE_NAMES) {
-    snap[name] = (await database.table(name).toArray()) as Record<string, unknown>[];
+  for (const [name, rows] of entries) {
+    snap[name] = rows;
   }
   return snap;
 }
@@ -224,8 +237,22 @@ function assertRecordIntegrity(
   );
   if (relIssues.length > 0) {
     const first = relIssues[0];
-    const kindDesc = first.kind === 'missing' ? 'missing reference' : 'trashed reference';
+    const kindDesc =
+      first.kind === 'missing'
+        ? 'missing reference'
+        : first.kind === 'trashed'
+          ? 'trashed reference'
+          : first.kind === 'self_reference'
+            ? 'invalid self-reference'
+            : 'cross-universe reference violation';
     throw new Error(`Cannot ${actionLabel} — ${kindDesc}: ${first.message}`);
+  }
+
+  const structuralIssues = checkUniverseStructuralIntegrity(candidateSnap).filter(
+    (i) => i.store === storeName && i.ids.includes(recordId),
+  );
+  if (structuralIssues.length > 0) {
+    throw new Error(`Cannot ${actionLabel}: ${structuralIssues[0].message}`);
   }
 }
 
@@ -392,16 +419,45 @@ export async function listRevisions(options?: {
 
 export function parseRevisionSnapshot(
   snapshot: RevisionSnapshotRecord,
-): { ok: true; record: AnyEntityRecord } | { ok: false; error: string } {
+):
+  | { ok: true; record: AnyEntityRecord; isLegacyV1UniverseEntry?: false }
+  | { ok: true; record: null; legacyV1Entry: Record<string, unknown>; isLegacyV1UniverseEntry: true }
+  | { ok: false; error: string } {
   let raw: unknown;
   try {
     raw = JSON.parse(snapshot.snapshotJson);
   } catch {
     return { ok: false, error: 'Stored revision snapshot is not valid JSON.' };
   }
+
+  if (
+    snapshot.entityType === 'universe_entry' &&
+    raw &&
+    typeof raw === 'object' &&
+    !Array.isArray(raw) &&
+    (typeof (raw as Record<string, unknown>).universeId !== 'string' ||
+      !(raw as Record<string, unknown>).universeId)
+  ) {
+    const legacyParsed = legacyUniverseEntryV1Schema.safeParse(raw);
+    if (!legacyParsed.success) {
+      const issue = legacyParsed.error.issues[0];
+      const field = issue?.path?.length ? `${issue.path.join('.')}: ` : '';
+      return {
+        ok: false,
+        error: `Invalid legacy v1 Universe Entry snapshot — ${field}${issue?.message ?? 'validation failed.'}`,
+      };
+    }
+    return {
+      ok: true,
+      record: null,
+      legacyV1Entry: legacyParsed.data as unknown as Record<string, unknown>,
+      isLegacyV1UniverseEntry: true,
+    };
+  }
+
   try {
     const record = assertValidAndSafe(snapshot.entityType, raw);
-    return { ok: true, record };
+    return { ok: true, record, isLegacyV1UniverseEntry: false };
   } catch (err) {
     return {
       ok: false,
@@ -414,9 +470,13 @@ export function parseRevisionSnapshot(
  * Safely restores a selected revision snapshot.
  * - Reads target revision and all entity stores inside a single atomic transaction.
  * - Refuses incompatible/corrupt snapshots before writing anything.
- * - Prevents duplicate active `archiveCode` values and missing/trashed references.
+ * - For pre-v2 `universe_entry` snapshots lacking `universeId`:
+ *   - If an existing v2 record is present, preserves `current.universeId` and defaults
+ *     `canonStatus` to `'provisional'` (never infers `'confirmed_canon'`).
+ *   - If no v2 record exists (permanently deleted), blocks safely rather than guessing.
+ * - Prevents duplicate active `archiveCode` values, missing/trashed/cross-universe
+ *   references, self-references, duplicate links, and hierarchy cycles.
  * - Preserves the current version as a "Pre-restore snapshot" before overwriting.
- * - Preserves record identity (`id`, `createdAt`, `archiveCode`) and increments `revision`.
  */
 export async function restoreRevision(
   revisionId: string,
@@ -451,11 +511,37 @@ export async function restoreRevision(
       const storeSnap = await readAllEntityStores(database);
       const current = await table.get(targetRev.entityId);
 
+      let sourceRecord: AnyEntityRecord;
+      if (parsed.isLegacyV1UniverseEntry) {
+        if (!current) {
+          throw new Error(
+            'Cannot restore this pre-v2 Universe Entry revision because the record was permanently deleted and its universe identity cannot be recovered safely.',
+          );
+        }
+        const currentUniverseEntry = current as UniverseEntryRecord;
+        sourceRecord = assertValidAndSafe('universe_entry', {
+          ...parsed.legacyV1Entry,
+          universeId: currentUniverseEntry.universeId,
+          subtype: '',
+          canonStatus: 'provisional', // Never infer confirmed canon from legacy approvalStatus.
+          chronologySortKey: null,
+          parentEntryId: null,
+          limitations: '',
+          objectives: '',
+          continuityKind: null,
+          resolutionStatus: null,
+          decisionReason: '',
+          supersededByEntryId: null,
+        });
+      } else {
+        sourceRecord = parsed.record;
+      }
+
       const candidateRecord: AnyEntityRecord = {
-        ...parsed.record,
+        ...sourceRecord,
         id: current ? current.id : targetRev.entityId,
-        createdAt: current ? current.createdAt : parsed.record.createdAt,
-        archiveCode: current ? current.archiveCode : parsed.record.archiveCode,
+        createdAt: current ? current.createdAt : sourceRecord.createdAt,
+        archiveCode: current ? current.archiveCode : sourceRecord.archiveCode,
         updatedAt: now,
         revision: (current ? current.revision : targetRev.revision) + 1,
         deletedAt: current ? current.deletedAt : null,
@@ -800,6 +886,7 @@ export async function restoreMultipleFromTrash(
         pruned = false;
         const candidateSnap = buildCandidateSnap();
         const allIssues = checkRelationshipIntegrity(candidateSnap).filter((i) => !i.sourceDeleted);
+        const structuralIssues = checkUniverseStructuralIntegrity(candidateSnap);
 
         for (const cand of Array.from(eligible.values())) {
           const entry = ENTITY_REGISTRY[cand.entityType];
@@ -809,16 +896,36 @@ export async function restoreMultipleFromTrash(
           if (myIssues.length > 0) {
             eligible.delete(cand.key);
             pruned = true;
-            const hasMissing = myIssues.some((i) => i.kind === 'missing');
-            const reason = hasMissing
-              ? `Restore blocked — missing required reference: ${myIssues[0].message}`
-              : `Restore blocked — referenced record is still in Trash: ${myIssues[0].message} Select and restore linked records together.`;
+            const first = myIssues[0];
+            const reason =
+              first.kind === 'missing'
+                ? `Restore blocked — missing required reference: ${first.message}`
+                : first.kind === 'trashed'
+                  ? `Restore blocked — referenced record is still in Trash: ${first.message} Select and restore linked records together.`
+                  : first.kind === 'self_reference'
+                    ? `Restore blocked — invalid self-reference: ${first.message}`
+                    : `Restore blocked — cross-universe reference violation: ${first.message}`;
             blockedByRelationships.push({
               entityType: cand.entityType,
               id: cand.id,
               title: cand.title,
               issues: myIssues,
               reason,
+            });
+            continue;
+          }
+
+          const myStruct = structuralIssues.filter(
+            (s) => s.store === entry.storeName && s.ids.includes(cand.id),
+          );
+          if (myStruct.length > 0) {
+            eligible.delete(cand.key);
+            pruned = true;
+            conflicts.push({
+              entityType: cand.entityType,
+              id: cand.id,
+              title: cand.title,
+              reason: `Restore blocked — ${myStruct[0].message}`,
             });
           }
         }

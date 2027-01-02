@@ -17,6 +17,7 @@ import {
 import type { AsyncState } from './repository';
 
 export interface IdeaFormInput {
+  universeId?: string | null;
   archiveCode: string;
   title: string;
   genre: string;
@@ -88,8 +89,8 @@ export function generateNextIdeaArchiveCode(
 }
 
 /**
- * Normalizes and validates an idea form payload strictly against the existing
- * Stage 1 Zod `ideaSchema`. Never invents or drops schema fields.
+ * Normalizes and validates an idea form payload strictly against the Zod
+ * `ideaSchema`. Preserves optional nullable `universeId` (default `null`).
  */
 export function validateIdeaDraft(
   input: IdeaFormInput,
@@ -103,6 +104,10 @@ export function validateIdeaDraft(
 ): IdeaValidationResult {
   const normalized = {
     id: metadata.id,
+    universeId:
+      typeof input.universeId === 'string' && input.universeId.trim()
+        ? input.universeId.trim()
+        : null,
     archiveCode: input.archiveCode.trim(),
     title: input.title.trim(),
     genre: input.genre.trim(),
@@ -313,13 +318,20 @@ export async function updateIdea(
   },
 ): Promise<SaveRecordResult<IdeaRecord>> {
   const now = new Date().toISOString();
-  const validated = validateIdeaDraft(input, {
-    id: existing.id,
-    createdAt: existing.createdAt,
-    updatedAt: now,
-    deletedAt: existing.deletedAt,
-    revision: existing.revision,
-  });
+  const validated = validateIdeaDraft(
+    {
+      ...input,
+      universeId:
+        input.universeId === undefined ? (existing.universeId ?? null) : input.universeId,
+    },
+    {
+      id: existing.id,
+      createdAt: existing.createdAt,
+      updatedAt: now,
+      deletedAt: existing.deletedAt,
+      revision: existing.revision,
+    },
+  );
 
   if (!validated.ok) {
     throw new Error(validated.message);

@@ -6,12 +6,15 @@ import {
   characterSchema,
   episodeSchema,
   ideaSchema,
+  legacyUniverseEntryV1Schema,
   promptSchema,
   publishingRecordSchema,
   revisionSnapshotSchema,
   scriptSchema,
   studioMetaSchema,
   universeEntrySchema,
+  universeLinkSchema,
+  universeSchema,
   type AnalyticsRecord,
   type AssetRecord,
   type CharacterRecord,
@@ -22,12 +25,16 @@ import {
   type PublishingRecord,
   type ScriptRecord,
   type UniverseEntryRecord,
+  type UniverseLinkRecord,
+  type UniverseRecord,
 } from '@/domain/schemas';
 import type { TiaStudioDatabase } from './database';
 
 export type AnyEntityRecord =
   | IdeaRecord
+  | UniverseRecord
   | UniverseEntryRecord
+  | UniverseLinkRecord
   | CharacterRecord
   | ScriptRecord
   | EpisodeRecord
@@ -38,7 +45,9 @@ export type AnyEntityRecord =
 
 export type EntityStoreName =
   | 'ideas'
+  | 'universes'
   | 'universeEntries'
+  | 'universeLinks'
   | 'characters'
   | 'scripts'
   | 'episodes'
@@ -53,9 +62,30 @@ export type AllStoreName =
   | 'activity'
   | 'studioMeta';
 
-export const ENTITY_STORE_NAMES: readonly EntityStoreName[] = [
+export const V1_ENTITY_STORE_NAMES: readonly EntityStoreName[] = [
   'ideas',
   'universeEntries',
+  'characters',
+  'scripts',
+  'episodes',
+  'assets',
+  'prompts',
+  'publishingRecords',
+  'analyticsRecords',
+] as const;
+
+export const V1_ALL_STORE_NAMES: readonly AllStoreName[] = [
+  ...V1_ENTITY_STORE_NAMES,
+  'revisions',
+  'activity',
+  'studioMeta',
+] as const;
+
+export const ENTITY_STORE_NAMES: readonly EntityStoreName[] = [
+  'ideas',
+  'universes',
+  'universeEntries',
+  'universeLinks',
   'characters',
   'scripts',
   'episodes',
@@ -96,6 +126,16 @@ export const ENTITY_REGISTRY: Record<EntityType, EntityRegistryEntry> = {
     getTitle: (r) => (r as IdeaRecord).title,
     getTable: (d) => d.ideas as unknown as EntityTable<AnyEntityRecord, 'id'>,
   },
+  universe: {
+    entityType: 'universe',
+    storeName: 'universes',
+    label: 'Universe',
+    pluralLabel: 'Universes',
+    route: '/bible',
+    schema: universeSchema as EntityRegistryEntry['schema'],
+    getTitle: (r) => (r as UniverseRecord).name,
+    getTable: (d) => d.universes as unknown as EntityTable<AnyEntityRecord, 'id'>,
+  },
   universe_entry: {
     entityType: 'universe_entry',
     storeName: 'universeEntries',
@@ -105,6 +145,19 @@ export const ENTITY_REGISTRY: Record<EntityType, EntityRegistryEntry> = {
     schema: universeEntrySchema as EntityRegistryEntry['schema'],
     getTitle: (r) => (r as UniverseEntryRecord).title,
     getTable: (d) => d.universeEntries as unknown as EntityTable<AnyEntityRecord, 'id'>,
+  },
+  universe_link: {
+    entityType: 'universe_link',
+    storeName: 'universeLinks',
+    label: 'Universe Relationship',
+    pluralLabel: 'Relationships',
+    route: '/bible',
+    schema: universeLinkSchema as EntityRegistryEntry['schema'],
+    getTitle: (r) => {
+      const l = r as UniverseLinkRecord;
+      return `${l.relationType.replace(/_/g, ' ')} (${l.sourceId} → ${l.targetId})`;
+    },
+    getTable: (d) => d.universeLinks as unknown as EntityTable<AnyEntityRecord, 'id'>,
   },
   character: {
     entityType: 'character',
@@ -186,9 +239,36 @@ export const ENTITY_REGISTRY: Record<EntityType, EntityRegistryEntry> = {
 
 export const ENTITY_TYPES: readonly EntityType[] = Object.keys(ENTITY_REGISTRY) as EntityType[];
 
-export const STORE_SCHEMAS: Record<AllStoreName, { safeParse: (v: unknown) => { success: true; data: unknown } | { success: false; error: { issues: Array<{ message: string; path: PropertyKey[] }> } } }> = {
+type SafeParseSchema = {
+  safeParse: (v: unknown) =>
+    | { success: true; data: unknown }
+    | { success: false; error: { issues: Array<{ message: string; path: PropertyKey[] }> } };
+};
+
+export const STORE_SCHEMAS: Record<AllStoreName, SafeParseSchema> = {
   ideas: ideaSchema,
+  universes: universeSchema,
   universeEntries: universeEntrySchema,
+  universeLinks: universeLinkSchema,
+  characters: characterSchema,
+  scripts: scriptSchema,
+  episodes: episodeSchema,
+  assets: assetSchema,
+  prompts: promptSchema,
+  publishingRecords: publishingRecordSchema,
+  analyticsRecords: analyticsRecordSchema,
+  revisions: revisionSnapshotSchema,
+  activity: activityEventSchema,
+  studioMeta: studioMetaSchema,
+};
+
+/**
+ * Historical v1 schemas used strictly when validating `schemaVersion === 1` backups
+ * before running `migrateBackupV1ToV2()`.
+ */
+export const V1_STORE_SCHEMAS: Partial<Record<AllStoreName, SafeParseSchema>> = {
+  ideas: ideaSchema,
+  universeEntries: legacyUniverseEntryV1Schema,
   characters: characterSchema,
   scripts: scriptSchema,
   episodes: episodeSchema,
@@ -203,7 +283,9 @@ export const STORE_SCHEMAS: Record<AllStoreName, { safeParse: (v: unknown) => { 
 
 export const STORE_LABELS: Record<AllStoreName, string> = {
   ideas: 'Ideas',
+  universes: 'Universes',
   universeEntries: 'Universe Bible',
+  universeLinks: 'Universe Relationships',
   characters: 'Characters',
   scripts: 'Scripts',
   episodes: 'Episodes',

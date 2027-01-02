@@ -55,8 +55,9 @@ after(() => {
 });
 
 describe('Schema version', () => {
-  it('preserves schema version 1', () => {
-    assert.equal(schemas.ARCHIVE_SCHEMA_VERSION, 1);
+  it('sets ARCHIVE_SCHEMA_VERSION to 2 while preserving v1 constant', () => {
+    assert.equal(schemas.ARCHIVE_SCHEMA_VERSION, 2);
+    assert.equal(schemas.LEGACY_ARCHIVE_SCHEMA_VERSION_V1, 1);
   });
 });
 
@@ -140,21 +141,59 @@ describe('ideaSchema', () => {
 });
 
 describe('universeEntrySchema', () => {
-  it('accepts all categories and isolates default tag arrays', () => {
-    for (const category of ['canon', 'rule', 'timeline', 'symbol', 'mythology', 'location']) {
+  it('accepts all categories, defaults canonStatus to provisional, and preserves legacy v1 schema', () => {
+    for (const category of [
+      'canon',
+      'rule',
+      'location',
+      'organization',
+      'timeline',
+      'lore',
+      'symbol',
+      'mythology',
+      'continuity',
+    ]) {
       assert.equal(
-        schemas.universeEntrySchema.safeParse({ ...BASE, title: 'Entry', category }).success,
+        schemas.universeEntrySchema.safeParse({ ...BASE, universeId: 'unv-1', title: 'Entry', category }).success,
         true,
       );
     }
-    const first = schemas.universeEntrySchema.parse({ ...BASE, title: 'Law 1', category: 'rule' });
-    const second = schemas.universeEntrySchema.parse({ ...BASE, title: 'Law 2', category: 'rule' });
+    assert.equal(
+      schemas.universeEntrySchema.safeParse({ ...BASE, title: 'Missing Universe', category: 'rule' }).success,
+      false,
+    );
+    const first = schemas.universeEntrySchema.parse({
+      ...BASE,
+      universeId: 'unv-1',
+      title: 'Law 1',
+      category: 'rule',
+      approvalStatus: 'approved',
+    });
+    const second = schemas.universeEntrySchema.parse({
+      ...BASE,
+      universeId: 'unv-1',
+      title: 'Law 2',
+      category: 'rule',
+    });
     first.tags.push('immutable');
     assert.deepEqual(second.tags, []);
-    assert.equal(first.approvalStatus, 'draft');
+    assert.equal(first.approvalStatus, 'approved');
+    assert.equal(first.canonStatus, 'provisional'); // Never infer confirmed_canon!
+    assert.equal(second.approvalStatus, 'draft');
     assert.equal(
-      schemas.universeEntrySchema.safeParse({ ...BASE, title: 'Bad', category: 'unknown' }).success,
+      schemas.universeEntrySchema.safeParse({ ...BASE, universeId: 'unv-1', title: 'Bad', category: 'unknown' }).success,
       false,
+    );
+
+    // Legacy v1 schema still accepts historical Stage 1–3 records without universeId
+    assert.equal(
+      schemas.legacyUniverseEntryV1Schema.safeParse({
+        ...BASE,
+        title: 'Legacy Entry',
+        category: 'canon',
+        approvalStatus: 'approved',
+      }).success,
+      true,
     );
   });
 });
@@ -530,9 +569,55 @@ describe('Stage 1 stored-data compatibility', () => {
     };
 
     assert.deepEqual(schemas.studioMetaSchema.parse(storedMeta), storedMeta);
-    assert.deepEqual(schemas.ideaSchema.parse(storedIdea), storedIdea);
-    assert.deepEqual(schemas.ideaSchema.parse(storedSoftDeletedIdea), storedSoftDeletedIdea);
+    assert.deepEqual(schemas.ideaSchema.parse(storedIdea), { ...storedIdea, universeId: null });
+    assert.deepEqual(schemas.ideaSchema.parse(storedSoftDeletedIdea), {
+      ...storedSoftDeletedIdea,
+      universeId: null,
+    });
     assert.deepEqual(schemas.episodeSchema.parse(storedEpisode), storedEpisode);
     assert.deepEqual(schemas.scriptSchema.parse(storedScript), storedScript);
+  });
+});
+
+describe('Stage 4 M0 schemas (canonStatus, universe, universeLink)', () => {
+  it('validates canonStatusSchema, universeSchema, and universeLinkSchema boundaries', () => {
+    for (const cs of ['confirmed_canon', 'provisional', 'deprecated', 'unresolved']) {
+      assert.equal(schemas.canonStatusSchema.safeParse(cs).success, true);
+    }
+    assert.equal(schemas.canonStatusSchema.safeParse('approved').success, false);
+
+    const universe = schemas.universeSchema.parse({ ...BASE, name: 'The Glass Meridian' });
+    assert.equal(universe.status, 'active');
+    assert.deepEqual(universe.themes, []);
+    assert.equal(schemas.universeSchema.safeParse({ ...BASE, name: '' }).success, false);
+
+    const link = schemas.universeLinkSchema.parse({
+      ...BASE,
+      universeId: 'unv-1',
+      sourceEntityType: 'universe_entry',
+      sourceId: 'uen-1',
+      targetEntityType: 'idea',
+      targetId: 'idea-1',
+      relationType: 'references',
+    });
+    assert.equal(link.isCrossUniverse, false);
+    assert.equal(link.targetUniverseId, null);
+    assert.equal(link.canonStatus, 'provisional');
+    assert.equal(schemas.SYMMETRIC_UNIVERSE_LINK_RELATIONS.has('associated_with'), true);
+    assert.equal(schemas.SYMMETRIC_UNIVERSE_LINK_RELATIONS.has('opposes'), true);
+    assert.equal(schemas.SYMMETRIC_UNIVERSE_LINK_RELATIONS.has('contradicts'), true);
+    assert.equal(schemas.SYMMETRIC_UNIVERSE_LINK_RELATIONS.has('located_in'), false);
+    assert.equal(
+      schemas.universeLinkSchema.safeParse({
+        ...BASE,
+        universeId: '',
+        sourceEntityType: 'universe_entry',
+        sourceId: 'uen-1',
+        targetEntityType: 'universe_entry',
+        targetId: 'uen-2',
+        relationType: 'located_in',
+      }).success,
+      false,
+    );
   });
 });

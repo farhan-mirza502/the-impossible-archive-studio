@@ -11,7 +11,13 @@ import type {
   StudioOverviewSnapshot,
   WorkflowStageCounts,
 } from './adapter';
-import { DATABASE_NAME, db } from './database';
+import {
+  DATABASE_NAME,
+  clearDatabaseUpgradeState,
+  db,
+  getDatabaseUpgradeState,
+  subscribeDatabaseUpgradeState,
+} from './database';
 
 function emptyWorkflowCounts(): WorkflowStageCounts {
   return Object.fromEntries(WORKFLOW_STAGES.map((stage) => [stage, 0])) as WorkflowStageCounts;
@@ -22,6 +28,8 @@ function isActiveRecord(record: { deletedAt?: string | null }): boolean {
 }
 
 function formatError(err: unknown): string {
+  const upgrade = getDatabaseUpgradeState();
+  if (upgrade.message) return upgrade.message;
   if (err instanceof Error && err.message) return err.message;
   return 'Unable to access local browser storage (IndexedDB).';
 }
@@ -29,7 +37,17 @@ function formatError(err: unknown): string {
 export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
   return db.transaction('rw', db.studioMeta, async () => {
     const existing = await db.studioMeta.get('primary');
-    if (existing) return existing;
+    if (existing) {
+      if (existing.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
+        const updated: StudioMetaRecord = {
+          ...existing,
+          schemaVersion: ARCHIVE_SCHEMA_VERSION,
+        };
+        await db.studioMeta.put(updated);
+        return updated;
+      }
+      return existing;
+    }
 
     const initial: StudioMetaRecord = {
       key: 'primary',
@@ -45,22 +63,19 @@ export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
   });
 }
 
-export async function readStorageHealth(): Promise<StorageHealth> {
-  if (typeof indexedDB === 'undefined') {
-    return {
-      available: false,
-      databaseName: DATABASE_NAME,
-      schemaVersion: ARCHIVE_SCHEMA_VERSION,
-      persisted: null,
-      usageBytes: null,
-      quotaBytes: null,
-      meta: null,
-    };
+const persistenceListeners = new Set<(persisted: boolean | null) => void>();
+
+function notifyPersistenceListeners(persisted: boolean | null): void {
+  for (const listener of persistenceListeners) {
+    listener(persisted);
   }
+}
 
-  const meta = (await db.studioMeta.get('primary')) ?? null;
-  const available = db.isOpen();
-
+async function readStorageManagerStatus(): Promise<{
+  persisted: boolean | null;
+  usageBytes: number | null;
+  quotaBytes: number | null;
+}> {
   let persisted: boolean | null = null;
   let usageBytes: number | null = null;
   let quotaBytes: number | null = null;
@@ -80,6 +95,26 @@ export async function readStorageHealth(): Promise<StorageHealth> {
     }
   }
 
+  return { persisted, usageBytes, quotaBytes };
+}
+
+export async function readStorageHealth(): Promise<StorageHealth> {
+  if (typeof indexedDB === 'undefined') {
+    return {
+      available: false,
+      databaseName: DATABASE_NAME,
+      schemaVersion: ARCHIVE_SCHEMA_VERSION,
+      persisted: null,
+      usageBytes: null,
+      quotaBytes: null,
+      meta: null,
+    };
+  }
+
+  const meta = (await db.studioMeta.get('primary')) ?? null;
+  const available = db.isOpen();
+  const { persisted, usageBytes, quotaBytes } = await readStorageManagerStatus();
+
   return {
     available,
     databaseName: DATABASE_NAME,
@@ -96,16 +131,41 @@ export async function requestPersistentStorage(): Promise<boolean | null> {
     return null;
   }
   try {
-    return await navigator.storage.persist();
+    const granted = await navigator.storage.persist();
+    notifyPersistenceListeners(granted);
+    return granted;
   } catch {
     return false;
   }
 }
 
+function getAllOverviewTables() {
+  return [
+    db.ideas,
+    db.universes,
+    db.universeEntries,
+    db.universeLinks,
+    db.characters,
+    db.scripts,
+    db.episodes,
+    db.assets,
+    db.prompts,
+    db.publishingRecords,
+    db.analyticsRecords,
+    db.revisions,
+    db.activity,
+    db.studioMeta,
+  ];
+}
+
 export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
-  const [
+  // Single atomic readonly transaction across all 14 stores prevents multi-tx storms
+  // during post-import reloads and record saves.
+  const {
     ideas,
+    universes,
     universeEntries,
+    universeLinks,
     characters,
     scripts,
     episodes,
@@ -116,25 +176,80 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     revisionsCount,
     activityCount,
     recentActivity,
-    health,
-  ] = await Promise.all([
-    db.ideas.toArray(),
-    db.universeEntries.toArray(),
-    db.characters.toArray(),
-    db.scripts.toArray(),
-    db.episodes.toArray(),
-    db.assets.toArray(),
-    db.prompts.toArray(),
-    db.publishingRecords.toArray(),
-    db.analyticsRecords.toArray(),
-    db.revisions.count(),
-    db.activity.count(),
-    db.activity.orderBy('createdAt').reverse().limit(8).toArray(),
-    readStorageHealth(),
-  ]);
+    meta,
+  } = await db.transaction('r', getAllOverviewTables(), async () => {
+    const [
+      ideasRows,
+      universesRows,
+      universeEntriesRows,
+      universeLinksRows,
+      charactersRows,
+      scriptsRows,
+      episodesRows,
+      assetsRows,
+      promptsRows,
+      publishingRows,
+      analyticsRows,
+      revisionsTotal,
+      activityTotal,
+      recentAct,
+      primaryMeta,
+    ] = await Promise.all([
+      db.ideas.toArray(),
+      db.universes.toArray(),
+      db.universeEntries.toArray(),
+      db.universeLinks.toArray(),
+      db.characters.toArray(),
+      db.scripts.toArray(),
+      db.episodes.toArray(),
+      db.assets.toArray(),
+      db.prompts.toArray(),
+      db.publishingRecords.toArray(),
+      db.analyticsRecords.toArray(),
+      db.revisions.count(),
+      db.activity.count(),
+      db.activity.orderBy('createdAt').reverse().limit(8).toArray(),
+      db.studioMeta.get('primary'),
+    ]);
+    return {
+      ideas: ideasRows,
+      universes: universesRows,
+      universeEntries: universeEntriesRows,
+      universeLinks: universeLinksRows,
+      characters: charactersRows,
+      scripts: scriptsRows,
+      episodes: episodesRows,
+      assets: assetsRows,
+      prompts: promptsRows,
+      publishingRecords: publishingRows,
+      analyticsRecords: analyticsRows,
+      revisionsCount: revisionsTotal,
+      activityCount: activityTotal,
+      recentActivity: recentAct,
+      meta: primaryMeta ?? null,
+    };
+  });
+
+  // Query Storage Manager IPC strictly outside the IndexedDB transaction.
+  const { persisted, usageBytes, quotaBytes } =
+    typeof indexedDB === 'undefined'
+      ? { persisted: null, usageBytes: null, quotaBytes: null }
+      : await readStorageManagerStatus();
+
+  const health: StorageHealth = {
+    available: typeof indexedDB !== 'undefined' && db.isOpen(),
+    databaseName: DATABASE_NAME,
+    schemaVersion: meta?.schemaVersion ?? ARCHIVE_SCHEMA_VERSION,
+    persisted,
+    usageBytes,
+    quotaBytes,
+    meta,
+  };
 
   const activeIdeas = ideas.filter(isActiveRecord);
+  const activeUniverses = universes.filter(isActiveRecord);
   const activeBible = universeEntries.filter(isActiveRecord);
+  const activeLinks = universeLinks.filter(isActiveRecord);
   const activeCharacters = characters.filter(isActiveRecord);
   const activeScripts = scripts.filter(isActiveRecord);
   const activeEpisodes = episodes.filter(isActiveRecord);
@@ -145,7 +260,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
 
   const trashedRecords =
     ideas.length - activeIdeas.length +
+    (universes.length - activeUniverses.length) +
     (universeEntries.length - activeBible.length) +
+    (universeLinks.length - activeLinks.length) +
     (characters.length - activeCharacters.length) +
     (scripts.length - activeScripts.length) +
     (episodes.length - activeEpisodes.length) +
@@ -211,7 +328,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
 
   const counts: StudioCounts = {
     ideas: activeIdeas.length,
+    universes: activeUniverses.length,
     universeEntries: activeBible.length,
+    universeLinks: activeLinks.length,
     characters: activeCharacters.length,
     scripts: activeScripts.length,
     episodes: activeEpisodes.length,
@@ -257,7 +376,25 @@ export function useStudioOverview(): AsyncState<StudioOverviewSnapshot> {
 
   const retry = useCallback(() => {
     setQueryError(null);
+    clearDatabaseUpgradeState();
+    try {
+      if (!db.isOpen()) {
+        void db.open().catch((err: unknown) => {
+          setQueryError(formatError(err));
+        });
+      }
+    } catch (err) {
+      setQueryError(formatError(err));
+    }
     setAttempt((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    return subscribeDatabaseUpgradeState((state) => {
+      if (state.message) {
+        setQueryError(state.message);
+      }
+    });
   }, []);
 
   useEffect(() => {
@@ -306,6 +443,84 @@ export function useStudioOverview(): AsyncState<StudioOverviewSnapshot> {
   }
 
   return { status: 'ready', data: result.data, error: null, retry };
+}
+
+export interface StorageStatusState {
+  status: 'loading' | 'ready' | 'error';
+  persisted: boolean | null;
+  error: string | null;
+}
+
+/**
+ * Lightweight storage status hook for persistent shell chrome (top bar).
+ * Checks persistence API and database upgrade/error events without subscribing
+ * to or scanning all 14 entity stores on every mutation.
+ */
+export function useStorageStatus(): StorageStatusState {
+  const [state, setState] = useState<StorageStatusState>(() => {
+    if (typeof indexedDB === 'undefined') {
+      return {
+        status: 'error',
+        persisted: null,
+        error: 'IndexedDB is unavailable in this browser environment.',
+      };
+    }
+    const upgrade = getDatabaseUpgradeState();
+    if (upgrade.message) {
+      return { status: 'error', persisted: null, error: upgrade.message };
+    }
+    return { status: 'loading', persisted: null, error: null };
+  });
+
+  useEffect(() => {
+    if (typeof indexedDB === 'undefined') return;
+    let cancelled = false;
+
+    const unsubUpgrade = subscribeDatabaseUpgradeState((upgrade) => {
+      if (cancelled) return;
+      if (upgrade.message) {
+        setState({ status: 'error', persisted: null, error: upgrade.message });
+      }
+    });
+
+    const onPersistence = (persisted: boolean | null) => {
+      if (cancelled) return;
+      setState((prev) =>
+        prev.status === 'error' ? prev : { status: 'ready', persisted, error: null },
+      );
+    };
+    persistenceListeners.add(onPersistence);
+
+    void (async () => {
+      try {
+        let persisted: boolean | null = null;
+        if (typeof navigator !== 'undefined' && typeof navigator.storage?.persisted === 'function') {
+          try {
+            persisted = await navigator.storage.persisted();
+          } catch {
+            persisted = null;
+          }
+        }
+        if (!cancelled) {
+          setState((prev) =>
+            prev.status === 'error' ? prev : { status: 'ready', persisted, error: null },
+          );
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setState({ status: 'error', persisted: null, error: formatError(err) });
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      unsubUpgrade();
+      persistenceListeners.delete(onPersistence);
+    };
+  }, []);
+
+  return state;
 }
 
 export function formatBytes(bytes: number | null): string {
