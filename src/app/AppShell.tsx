@@ -29,12 +29,16 @@ export function AppShell({ children }: AppShellProps) {
   const storageStatus = useStorageStatus();
 
   const isIdeasSubroute = location.pathname.startsWith('/ideas/');
+  const isBibleSubroute = location.pathname.startsWith('/bible/');
   const currentModule =
     STUDIO_MODULES.find((mod) => mod.route === location.pathname) ??
-    (isIdeasSubroute ? STUDIO_MODULES.find((mod) => mod.id === 'ideas') : undefined);
+    (isIdeasSubroute ? STUDIO_MODULES.find((mod) => mod.id === 'ideas') : undefined) ??
+    (isBibleSubroute ? STUDIO_MODULES.find((mod) => mod.id === 'bible') : undefined);
   const isSystemSubroute = location.pathname.startsWith('/system/');
   const isDrawerRoute =
-    DRAWER_MODULES.some((mod) => mod.route === location.pathname) || isSystemSubroute;
+    DRAWER_MODULES.some((mod) => mod.route === location.pathname) ||
+    isSystemSubroute ||
+    isBibleSubroute;
 
   const primaryBottomModules = BOTTOM_PRIMARY_IDS.map(
     (id) => STUDIO_MODULES.find((mod) => mod.id === id)!,
@@ -60,12 +64,18 @@ export function AppShell({ children }: AppShellProps) {
       document.title = 'Edit Idea — TIA STUDIO';
     } else if (isIdeasSubroute) {
       document.title = 'Idea Details — TIA STUDIO';
+    } else if (location.pathname === '/bible/new') {
+      document.title = 'New Universe — TIA STUDIO';
+    } else if (isBibleSubroute && location.pathname.endsWith('/edit')) {
+      document.title = 'Edit Universe — TIA STUDIO';
+    } else if (isBibleSubroute) {
+      document.title = 'Universe Details — TIA STUDIO';
     } else {
       document.title = currentModule
         ? `${currentModule.title} — TIA STUDIO`
         : 'TIA STUDIO — The Impossible Archive';
     }
-  }, [currentModule, isIdeasSubroute, location.pathname]);
+  }, [currentModule, isBibleSubroute, isIdeasSubroute, location.pathname]);
 
   const storageStatusLabel =
     storageStatus.status === 'error'
@@ -121,7 +131,8 @@ export function AppShell({ children }: AppShellProps) {
         <nav className="side-rail__group" aria-label="Archive modules">
           <span className="side-rail__group-label">Archive &amp; Release</span>
           {secondaryRailModules.map((mod) => {
-            const active = location.pathname === mod.route;
+            const active =
+              location.pathname === mod.route || (mod.id === 'bible' && isBibleSubroute);
             return (
               <Link
                 key={mod.id}

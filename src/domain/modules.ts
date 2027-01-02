@@ -107,9 +107,9 @@ export const STUDIO_MODULES: readonly StudioModuleDefinition[] = [
     title: 'Universe Bible',
     shortLabel: 'Bible',
     description:
-      'Preserve established canon, universe laws, timelines, recurring symbols, and approved mythology.',
-    plannedStage: 'Stage 3',
-    implementedInStage1: false,
+      'Manage independent fictional universes and preserve canon, laws, timelines, and continuity.',
+    plannedStage: 'Stage 4 · M1',
+    implementedInStage1: true,
     navPlacement: 'drawer',
     capabilities: [
       'Categorized canon rules, timelines, and recurring symbols',
