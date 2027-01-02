@@ -66,6 +66,14 @@ export function AppShell({ children }: AppShellProps) {
       document.title = 'Idea Details — TIA STUDIO';
     } else if (location.pathname === '/bible/new') {
       document.title = 'New Universe — TIA STUDIO';
+    } else if (/^\/bible\/[^/]+\/entries\/?$/.test(location.pathname)) {
+      document.title = 'Universe Entries — TIA STUDIO';
+    } else if (/^\/bible\/[^/]+\/entries\/new\/?$/.test(location.pathname)) {
+      document.title = 'New Entry — TIA STUDIO';
+    } else if (/^\/bible\/[^/]+\/entries\/[^/]+\/edit\/?$/.test(location.pathname)) {
+      document.title = 'Edit Entry — TIA STUDIO';
+    } else if (/^\/bible\/[^/]+\/entries\/[^/]+\/?$/.test(location.pathname)) {
+      document.title = 'Entry Details — TIA STUDIO';
     } else if (isBibleSubroute && location.pathname.endsWith('/edit')) {
       document.title = 'Edit Universe — TIA STUDIO';
     } else if (isBibleSubroute) {

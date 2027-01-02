@@ -669,7 +669,7 @@ export async function softDeleteRecord(
 }
 
 /**
- * Lists all soft-deleted (Trash) records across the 9 entity stores with
+ * Lists all soft-deleted (Trash) records across the 11 entity stores with
  * outgoing restore-blocking relationship issues AND incoming active dependents
  * that block permanent deletion.
  */
@@ -824,8 +824,12 @@ export async function restoreMultipleFromTrash(
         }
 
         const activeRows = (storeSnap[entry.storeName] ?? []) as unknown as AnyEntityRecord[];
+        const trimmedExistingCode = existing.archiveCode.trim();
         const codeCollision = activeRows.find(
-          (r) => r.id !== existing.id && r.deletedAt === null && r.archiveCode === existing.archiveCode,
+          (r) =>
+            r.id !== existing.id &&
+            r.deletedAt === null &&
+            r.archiveCode.trim() === trimmedExistingCode,
         );
         if (codeCollision) {
           conflicts.push({

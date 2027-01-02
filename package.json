@@ -17,7 +17,8 @@
     "test:m0": "node tests/stage4-m0-indexeddb.mjs",
     "test:universes": "node --test tests/universeService.test.mjs",
     "test:m1": "node tests/stage4-m1-indexeddb.mjs",
-    "test": "npm run test:schemas && npm run test:backup && npm run test:idb && npm run test:ideas && npm run test:ideas:idb && npm run test:assets && npm run test:recovery && npm run test:m0 && npm run test:universes && npm run test:m1",
+    "test:m2": "node tests/stage4-m2-indexeddb.mjs",
+    "test": "npm run test:schemas && npm run test:backup && npm run test:idb && npm run test:ideas && npm run test:ideas:idb && npm run test:assets && npm run test:recovery && npm run test:m0 && npm run test:universes && npm run test:m1 && npm run test:m2",
     "preview": "vite preview"
   },
   "dependencies": {

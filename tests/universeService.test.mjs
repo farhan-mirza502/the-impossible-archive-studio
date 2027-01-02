@@ -284,3 +284,270 @@ test('filterAndSortUniverses excludes trashed records and supports search, filte
     ['u2', 'u1', 'u3'],
   );
 });
+
+// =============================================================================
+// Stage 4 M2 — Universe Entry unit tests
+// =============================================================================
+
+function makeEntry(overrides = {}) {
+  return {
+    id: 'uen-1',
+    universeId: 'unv-1',
+    archiveCode: 'CAN-001',
+    title: 'The Salt-Clock Covenant',
+    category: 'canon',
+    subtype: 'Core Fact',
+    summary: 'Foundational pact regulating tidal memory.',
+    details: 'Signed during the first eclipse of the meridian.',
+    canonStatus: 'provisional',
+    approvalStatus: 'draft',
+    eraOrDate: 'First Tide',
+    chronologySortKey: null,
+    parentEntryId: null,
+    limitations: '',
+    objectives: '',
+    continuityKind: null,
+    resolutionStatus: null,
+    decisionReason: '',
+    supersededByEntryId: null,
+    tags: ['tidal', 'pact'],
+    createdAt: '2027-01-01T10:00:00.000Z',
+    updatedAt: '2027-01-02T10:00:00.000Z',
+    deletedAt: null,
+    revision: 1,
+    ...overrides,
+  };
+}
+
+test('generateNextUniverseEntryArchiveCode covers all 9 category prefixes and skips existing/trashed codes', () => {
+  const expectedPrefixes = {
+    canon: 'CAN',
+    rule: 'WRL',
+    location: 'LOC',
+    organization: 'ORG',
+    timeline: 'TIM',
+    lore: 'LOR',
+    symbol: 'SYM',
+    mythology: 'MYT',
+    continuity: 'CON',
+  };
+
+  for (const [category, prefix] of Object.entries(expectedPrefixes)) {
+    assert.equal(unvSvc.generateNextUniverseEntryArchiveCode(category, []), `${prefix}-001`);
+    assert.equal(
+      unvSvc.generateNextUniverseEntryArchiveCode(category, [
+        { archiveCode: `${prefix}-001` },
+        { archiveCode: `${prefix.toLowerCase()}-004` },
+        { archiveCode: 'UNV-099' },
+      ]),
+      `${prefix}-005`,
+    );
+  }
+});
+
+test('validateUniverseEntryDraft accepts valid drafts, trims/dedups tags, and returns friendly errors', () => {
+  const okRes = unvSvc.validateUniverseEntryDraft(
+    {
+      universeId: 'unv-1',
+      archiveCode: '  WRL-001  ',
+      title: '  Gravity Drift  ',
+      category: 'rule',
+      subtype: '  Physical Law  ',
+      summary: 'Objects fall sideways at dusk.',
+      details: 'Detailed rule mechanics.',
+      canonStatus: 'provisional',
+      approvalStatus: 'draft',
+      eraOrDate: '',
+      chronologySortKey: null,
+      parentEntryId: null,
+      limitations: 'Only occurs near coastal fog.',
+      objectives: '',
+      continuityKind: null,
+      resolutionStatus: null,
+      decisionReason: '',
+      supersededByEntryId: null,
+      tags: [' Physics ', 'physics', '', 'Fog'],
+    },
+    { ...BASE_META, id: 'uen-valid-1' },
+  );
+  assert.equal(okRes.ok, true);
+  assert.equal(okRes.record.archiveCode, 'WRL-001');
+  assert.equal(okRes.record.title, 'Gravity Drift');
+  assert.equal(okRes.record.subtype, 'Physical Law');
+  assert.deepEqual(okRes.record.tags, ['Physics', 'Fog']);
+
+  const badRes = unvSvc.validateUniverseEntryDraft(
+    {
+      universeId: '',
+      archiveCode: '   ',
+      title: ' ',
+      category: 'timeline',
+      subtype: 's'.repeat(61),
+      summary: '',
+      details: '',
+      canonStatus: 'invalid_canon',
+      approvalStatus: 'invalid_approval',
+      eraOrDate: 'e'.repeat(81),
+      chronologySortKey: Number.NaN,
+      parentEntryId: null,
+      limitations: '',
+      objectives: '',
+      continuityKind: 'bogus',
+      resolutionStatus: 'bogus',
+      decisionReason: '',
+      supersededByEntryId: null,
+      tags: ['t'.repeat(61)],
+    },
+    { ...BASE_META, id: 'uen-bad-1' },
+  );
+  assert.equal(badRes.ok, false);
+  assert.match(badRes.fieldErrors.universeId, /universe/i);
+  assert.match(badRes.fieldErrors.archiveCode, /Archive ID/i);
+  assert.match(badRes.fieldErrors.title, /required/i);
+  assert.ok(badRes.fieldErrors.subtype);
+  assert.ok(badRes.fieldErrors.canonStatus);
+  assert.ok(badRes.fieldErrors.approvalStatus);
+  assert.ok(badRes.fieldErrors.eraOrDate);
+  assert.ok(badRes.fieldErrors.chronologySortKey);
+  assert.ok(badRes.fieldErrors.continuityKind);
+  assert.ok(badRes.fieldErrors.resolutionStatus);
+  assert.ok(badRes.fieldErrors.tags);
+});
+
+test('listUniverseEntryTags and listUniverseEntrySubtypes exclude trashed records and dedup case-insensitively', () => {
+  const entries = [
+    makeEntry({ id: 'e1', subtype: 'Artifact', tags: ['Brass', 'Tidal'] }),
+    makeEntry({ id: 'e2', subtype: 'artifact', tags: ['brass', 'Forbidden'] }),
+    makeEntry({ id: 'e3', subtype: 'Deleted Sub', tags: ['GhostTag'], deletedAt: '2027-01-05T00:00:00.000Z' }),
+  ];
+  assert.deepEqual(unvSvc.listUniverseEntryTags(entries), ['Brass', 'Forbidden', 'Tidal']);
+  assert.deepEqual(unvSvc.listUniverseEntrySubtypes(entries), ['Artifact']);
+});
+
+test('filterAndSortUniverseEntries enforces universe scope, trashed exclusion, filters, and all 6 sort modes', () => {
+  const items = [
+    makeEntry({
+      id: 'e1',
+      universeId: 'unv-1',
+      archiveCode: 'TIM-002',
+      title: 'Beta Collapse',
+      category: 'timeline',
+      subtype: 'Era',
+      canonStatus: 'confirmed_canon',
+      approvalStatus: 'approved',
+      chronologySortKey: 200,
+      tags: ['collapse', 'tide'],
+      createdAt: '2027-01-01T01:00:00.000Z',
+      updatedAt: '2027-01-03T01:00:00.000Z',
+    }),
+    makeEntry({
+      id: 'e2',
+      universeId: 'unv-1',
+      archiveCode: 'TIM-001',
+      title: 'Alpha Foundation',
+      category: 'timeline',
+      subtype: 'Event',
+      canonStatus: 'provisional',
+      approvalStatus: 'approved',
+      chronologySortKey: -50,
+      limitations: 'Irreversible shift',
+      tags: ['origin'],
+      createdAt: '2027-01-02T01:00:00.000Z',
+      updatedAt: '2027-01-01T01:00:00.000Z',
+    }),
+    makeEntry({
+      id: 'e3',
+      universeId: 'unv-1',
+      archiveCode: 'TIM-010',
+      title: 'Zero Hour',
+      category: 'timeline',
+      subtype: 'Event',
+      canonStatus: 'unresolved',
+      approvalStatus: 'draft',
+      chronologySortKey: null,
+      eraOrDate: 'Unknown Era',
+      tags: ['mystery'],
+      createdAt: '2027-01-04T01:00:00.000Z',
+      updatedAt: '2027-01-02T01:00:00.000Z',
+    }),
+    makeEntry({
+      id: 'e-other-unv',
+      universeId: 'unv-2',
+      archiveCode: 'CAN-001',
+      title: 'Other Universe Entry',
+      category: 'canon',
+    }),
+    makeEntry({
+      id: 'e-trashed',
+      universeId: 'unv-1',
+      archiveCode: 'TIM-003',
+      title: 'Deleted Event',
+      category: 'timeline',
+      deletedAt: '2027-01-05T00:00:00.000Z',
+    }),
+  ];
+
+  // Strictly scoped to unv-1 and excludes trashed
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS).map((e) => e.id),
+    ['e1', 'e3', 'e2'],
+  );
+
+  // Filter by canonStatus and approvalStatus independently
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', {
+      ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS,
+      canonStatus: 'provisional',
+      approvalStatus: 'approved',
+    }).map((e) => e.id),
+    ['e2'],
+  );
+
+  // Filter by tag and subtype (case-insensitive)
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', {
+      ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS,
+      tag: 'COLLAPSE',
+    }).map((e) => e.id),
+    ['e1'],
+  );
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', {
+      ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS,
+      subtype: 'event',
+    }).map((e) => e.id),
+    ['e3', 'e2'],
+  );
+
+  // Search matches limitations field
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', {
+      ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS,
+      search: 'irreversible',
+    }).map((e) => e.id),
+    ['e2'],
+  );
+
+  // All 6 sort modes
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', { ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS, sort: 'updated_asc' }).map((e) => e.id),
+    ['e2', 'e3', 'e1'],
+  );
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', { ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS, sort: 'created_desc' }).map((e) => e.id),
+    ['e3', 'e2', 'e1'],
+  );
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', { ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS, sort: 'title_asc' }).map((e) => e.id),
+    ['e2', 'e1', 'e3'],
+  );
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', { ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS, sort: 'code_asc' }).map((e) => e.id),
+    ['e2', 'e1', 'e3'],
+  );
+  assert.deepEqual(
+    unvSvc.filterAndSortUniverseEntries(items, 'unv-1', { ...unvSvc.DEFAULT_UNIVERSE_ENTRY_FILTERS, sort: 'chronology_asc' }).map((e) => e.id),
+    ['e2', 'e1', 'e3'],
+  );
+});
+
