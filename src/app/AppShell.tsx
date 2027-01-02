@@ -4,7 +4,7 @@ import { Archive, Database } from 'lucide-react';
 import { ArchiveDrawer } from '@/components/ArchiveDrawer';
 import { ModuleIcon } from '@/components/ModuleIcon';
 import { DRAWER_MODULES, STUDIO_MODULES } from '@/domain/modules';
-import { useStudioOverview } from '@/storage/repository';
+import { useStorageStatus } from '@/storage/repository';
 
 const BOTTOM_PRIMARY_IDS = ['command', 'ideas', 'episodes', 'scripts'] as const;
 
@@ -26,7 +26,7 @@ interface AppShellProps {
 export function AppShell({ children }: AppShellProps) {
   const location = useLocation();
   const [drawerOpen, setDrawerOpen] = useState(false);
-  const overview = useStudioOverview();
+  const storageStatus = useStorageStatus();
 
   const isIdeasSubroute = location.pathname.startsWith('/ideas/');
   const currentModule =
@@ -68,18 +68,18 @@ export function AppShell({ children }: AppShellProps) {
   }, [currentModule, isIdeasSubroute, location.pathname]);
 
   const storageStatusLabel =
-    overview.status === 'error'
+    storageStatus.status === 'error'
       ? 'Storage Error'
-      : overview.status === 'loading'
+      : storageStatus.status === 'loading'
         ? 'Checking DB'
-        : overview.data?.health.persisted
+        : storageStatus.persisted
           ? 'Local · Persistent'
           : 'Local · IndexedDB';
 
   const pipClass =
-    overview.status === 'error'
+    storageStatus.status === 'error'
       ? 'status-pip status-pip--error'
-      : overview.data?.health.persisted
+      : storageStatus.persisted
         ? 'status-pip'
         : 'status-pip status-pip--warn';
 

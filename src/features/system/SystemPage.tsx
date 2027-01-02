@@ -149,7 +149,6 @@ export function SystemPage() {
         `Download handed off to your browser for ${handoff.fileName} (${exported.envelope.totalRecords} ${exported.envelope.totalRecords === 1 ? 'record' : 'records'}, ${formatBytes(handoff.byteLength)}, SHA-256 verified). This app cannot confirm the file finished saving — check your Downloads folder and copy it to Google Drive under /THE_IMPOSSIBLE_ARCHIVE/00_BACKUPS/.`,
       );
       setExportProgress(null);
-      overview.retry();
     } catch (err) {
       setExportProgress(null);
       setExportError(err instanceof Error ? err.message : 'Backup export failed.');
@@ -259,7 +258,6 @@ export function SystemPage() {
       setPreview(null);
       setConfirmOpen(false);
       resetReplaceSafeguards();
-      overview.retry();
     } catch (err) {
       setImportError(
         err instanceof Error

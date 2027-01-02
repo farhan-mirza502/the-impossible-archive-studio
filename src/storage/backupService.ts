@@ -1047,9 +1047,15 @@ export async function executeBackupImport(
       getAllDexieTables(database),
       async () => {
         // Read full live DB snapshot inside the transaction for stale-preview & invariant checks
+        const liveEntries = await Promise.all(
+          ALL_STORE_NAMES.map(async (storeName) => {
+            const rows = (await database.table(storeName).toArray()) as Record<string, unknown>[];
+            return [storeName, rows] as const;
+          }),
+        );
         const liveStores = {} as BackupStoresData;
-        for (const storeName of ALL_STORE_NAMES) {
-          liveStores[storeName] = (await database.table(storeName).toArray()) as Record<string, unknown>[];
+        for (const [storeName, rows] of liveEntries) {
+          liveStores[storeName] = rows;
         }
 
         const liveDbDigest = await computeDatabaseSnapshotDigest(liveStores);
@@ -1124,11 +1130,11 @@ export async function executeBackupImport(
           checkInjectedError();
         };
 
-        // 1. Entity stores
+        // 1. Entity stores (reuse consistent liveStores snapshot read at start of tx)
         for (const storeName of ENTITY_STORE_NAMES) {
           const table = database.table(storeName);
           const incomingRows = envelope.stores[storeName];
-          const existingRows = (await table.toArray()) as Record<string, unknown>[];
+          const existingRows = liveStores[storeName];
           const existingMap = new Map<string, Record<string, unknown>>();
           for (const row of existingRows) {
             existingMap.set(String(row.id), row);
@@ -1184,8 +1190,8 @@ export async function executeBackupImport(
           }
         }
 
-        // 3. Activity store
-        const existingActivity = (await database.activity.toArray()) as Record<string, unknown>[];
+        // 3. Activity store (reuse liveStores.activity read at start of tx)
+        const existingActivity = liveStores.activity;
         if (mode === 'replace_all') {
           await database.activity.clear();
           for (const act of envelope.stores.activity) {

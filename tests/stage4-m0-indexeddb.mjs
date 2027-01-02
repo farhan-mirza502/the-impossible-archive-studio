@@ -44,6 +44,7 @@ async function main() {
     import * as mut from '${path.resolve('src/storage/mutations.ts').replace(/\\/g, '/')}';
     import * as unv from '${path.resolve('src/storage/universeService.ts').replace(/\\/g, '/')}';
     import * as ideas from '${path.resolve('src/storage/ideasService.ts').replace(/\\/g, '/')}';
+    import * as repo from '${path.resolve('src/storage/repository.ts').replace(/\\/g, '/')}';
 
     window.__TIA_M0__ = {
       Dexie,
@@ -55,6 +56,7 @@ async function main() {
       ...mut,
       ...unv,
       ...ideas,
+      ...repo,
     };
     `,
     'utf8',
@@ -883,6 +885,45 @@ async function main() {
           { entityType: 'universe_link', id: bl.record.id },
         ], { database: batchDb });
         check('Batch Trash restore restores Universe + Entries + Link atomically', batchRes.restored === 4 && batchRes.blockedByRelationships.length === 0 && batchRes.conflicts.length === 0);
+
+        // ============================================================
+        // 11. Regression: single-tx readOverviewSnapshot & post-v1-import Idea save
+        // ============================================================
+        const origDefaultTx = T.db.transaction.bind(T.db);
+        const overviewTxModes = [];
+        T.db.transaction = (mode, tables, fn) => {
+          overviewTxModes.push(mode);
+          return origDefaultTx(mode, tables, fn);
+        };
+        let snapRes = null;
+        try {
+          if (!T.db.isOpen()) await T.db.open();
+          snapRes = await T.readOverviewSnapshot();
+        } finally {
+          T.db.transaction = origDefaultTx;
+        }
+        check(
+          'readOverviewSnapshot executes all 14 store reads in 1 readonly transaction',
+          overviewTxModes.length === 1 && overviewTxModes[0] === 'r' && snapRes?.health.available === true
+        );
+
+        const postImpDb = new T.TiaStudioDatabase('tia_m0_post_imp_save_' + Date.now(), { attachHandlers: false });
+        await postImpDb.open();
+        const postImpV1Prev = await T.validateAndPreviewBackup(JSON.stringify(popV1Env), 'post-imp.json', postImpDb);
+        await T.executeBackupImport(postImpV1Prev, 'merge_preserve', { confirmed: true, database: postImpDb });
+        const savedAfterImp = await T.createIdea(
+          { archiveCode: 'IDEA-099', title: 'Post-Import Spark', genre: 'Mystery', hook: 'H', premise: 'P', rating: 4, status: 'spark', notes: '' },
+          { database: postImpDb },
+        );
+        const savedAfterImpAct = await postImpDb.activity.where('entityId').equals(savedAfterImp.record.id).toArray();
+        check(
+          'First Idea save immediately after v1 backup import succeeds with created activity',
+          savedAfterImp.created === true &&
+            savedAfterImp.record.revision === 1 &&
+            savedAfterImpAct.length === 1 &&
+            savedAfterImpAct[0].action === 'created'
+        );
+        await postImpDb.delete();
 
         await batchDb.delete();
         await freshV2.delete();

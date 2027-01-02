@@ -130,9 +130,15 @@ function getMutationTables(database: TiaStudioDatabase) {
 async function readAllEntityStores(
   database: TiaStudioDatabase,
 ): Promise<Partial<BackupStoresData>> {
+  const entries = await Promise.all(
+    ENTITY_STORE_NAMES.map(async (name) => {
+      const rows = (await database.table(name).toArray()) as Record<string, unknown>[];
+      return [name, rows] as const;
+    }),
+  );
   const snap = {} as Partial<BackupStoresData>;
-  for (const name of ENTITY_STORE_NAMES) {
-    snap[name] = (await database.table(name).toArray()) as Record<string, unknown>[];
+  for (const [name, rows] of entries) {
+    snap[name] = rows;
   }
   return snap;
 }
