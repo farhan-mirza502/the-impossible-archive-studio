@@ -399,6 +399,9 @@ export function validateUniverseLinkDraft(
   };
 }
 
+const TEXT_COLLATOR = new Intl.Collator(undefined, { sensitivity: 'base' });
+const NUMERIC_COLLATOR = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
 /**
  * Pure deterministic search/filter/sort pipeline scoped strictly to one universe.
  */
@@ -455,14 +458,11 @@ export function filterAndSortUniverseEntries(
         return b.createdAt.localeCompare(a.createdAt) || a.archiveCode.localeCompare(b.archiveCode);
       case 'title_asc':
         return (
-          a.title.localeCompare(b.title, undefined, { sensitivity: 'base' }) ||
+          TEXT_COLLATOR.compare(a.title, b.title) ||
           a.archiveCode.localeCompare(b.archiveCode)
         );
       case 'code_asc':
-        return a.archiveCode.localeCompare(b.archiveCode, undefined, {
-          numeric: true,
-          sensitivity: 'base',
-        });
+        return NUMERIC_COLLATOR.compare(a.archiveCode, b.archiveCode);
       case 'chronology_asc': {
         const ak = a.chronologySortKey;
         const bk = b.chronologySortKey;
@@ -470,7 +470,7 @@ export function filterAndSortUniverseEntries(
         if (ak !== null && bk === null) return -1;
         if (ak === null && bk !== null) return 1;
         return (
-          a.eraOrDate.localeCompare(b.eraOrDate, undefined, { numeric: true, sensitivity: 'base' }) ||
+          NUMERIC_COLLATOR.compare(a.eraOrDate, b.eraOrDate) ||
           a.createdAt.localeCompare(b.createdAt)
         );
       }

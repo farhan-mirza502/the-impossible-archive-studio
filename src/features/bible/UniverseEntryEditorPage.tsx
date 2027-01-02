@@ -157,8 +157,11 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
   const submittingRef = useRef(false);
   // Tracks whether the creator manually customized the archiveCode on create.
   const codeManuallyEditedRef = useRef(false);
+  // Prevents stale async loadData responses from overwriting state after route/mode changes.
+  const loadIdRef = useRef(0);
 
   const loadData = async () => {
+    const loadId = ++loadIdRef.current;
     setLoading(true);
     setLoadError(null);
     setSubmitError(null);
@@ -172,6 +175,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
         throw new Error('IndexedDB is unavailable in this browser environment.');
       }
       if (!universeId) {
+        if (loadId !== loadIdRef.current) return;
         setUniverse(null);
         setExisting(null);
         return;
@@ -181,6 +185,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
         getUniverseById(universeId),
         listAllUniverseEntriesForCodeGen(),
       ]);
+      if (loadId !== loadIdRef.current) return;
 
       setUniverse(foundUniverse);
       setAllEntriesCache(allEntries);
@@ -211,6 +216,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
         setExisting(null);
       } else {
         const foundEntry = await getUniverseEntryById(entryId);
+        if (loadId !== loadIdRef.current) return;
         if (!foundEntry || foundEntry.deletedAt !== null || foundEntry.universeId !== foundUniverse.id) {
           setExisting(null);
         } else {
@@ -225,18 +231,50 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
         }
       }
     } catch (err) {
+      if (loadId !== loadIdRef.current) return;
       setLoadError(err instanceof Error ? err.message : 'Unable to prepare entry editor.');
     } finally {
-      setLoading(false);
+      if (loadId === loadIdRef.current) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
     void loadData();
+    return () => {
+      loadIdRef.current += 1;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [mode, universeId, entryId]);
 
   const categoryMeta = ENTRY_CATEGORY_META[form.category];
+
+  // Keep any field that already holds data on the saved record visible & editable so
+  // migrated v1 records (e.g., rule/symbol with eraOrDate) or edited entries never
+  // silently lose populated fields when saved or when switching categories.
+  const hasExistingEraOrDate = Boolean(existing && existing.eraOrDate.trim());
+  const hasExistingChronology = Boolean(existing && existing.chronologySortKey !== null);
+  const hasExistingLimitations = Boolean(existing && existing.limitations.trim());
+  const hasExistingObjectives = Boolean(existing && existing.objectives.trim());
+  const hasExistingContinuity = Boolean(
+    existing && (existing.continuityKind !== null || existing.resolutionStatus !== null),
+  );
+
+  const showEraOrDate = categoryMeta.showEraOrDate || hasExistingEraOrDate;
+  const showChronology = categoryMeta.showChronology || hasExistingChronology;
+  const showLimitations = categoryMeta.showLimitations || hasExistingLimitations;
+  const showObjectives = categoryMeta.showObjectives || hasExistingObjectives;
+  const showContinuity = categoryMeta.showContinuity || hasExistingContinuity;
+
+  const hasPreservedOtherCategoryFields = Boolean(
+    existing &&
+      ((!categoryMeta.showEraOrDate && hasExistingEraOrDate) ||
+        (!categoryMeta.showChronology && hasExistingChronology) ||
+        (!categoryMeta.showLimitations && hasExistingLimitations) ||
+        (!categoryMeta.showObjectives && hasExistingObjectives) ||
+        (!categoryMeta.showContinuity && hasExistingContinuity)),
+  );
 
   const isDirty = useMemo(
     () =>
@@ -272,32 +310,23 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
           ? generateNextUniverseEntryArchiveCode(nextCategory, allEntriesCache)
           : prev.archiveCode;
 
+      // Preserve category-specific draft values in state so switching back after an
+      // accidental tap restores every field verbatim. Submission only validates and
+      // saves visible fields (plus any pre-existing populated fields on edit).
       return {
         ...prev,
         category: nextCategory,
         archiveCode: nextArchiveCode,
-        // Clear category-specific fields that are hidden under the new category so
-        // invisible stale/invalid values can never fail validation or silently persist.
-        limitations: nextMeta.showLimitations ? prev.limitations : '',
-        objectives: nextMeta.showObjectives ? prev.objectives : '',
-        eraOrDate: nextMeta.showEraOrDate ? prev.eraOrDate : '',
-        chronologySortKey: nextMeta.showChronology ? prev.chronologySortKey : null,
-        continuityKind: nextMeta.showContinuity ? prev.continuityKind : null,
-        resolutionStatus: nextMeta.showContinuity ? prev.resolutionStatus : null,
-        // Preserve parentEntryId and supersededByEntryId verbatim; relationship editing arrives in M3+.
       };
     });
-    if (!nextMeta.showChronology) {
-      setChronologyInput('');
-    }
     setFieldErrors((prev) => {
       const next = { ...prev };
       delete next.category;
-      if (!nextMeta.showLimitations) delete next.limitations;
-      if (!nextMeta.showObjectives) delete next.objectives;
-      if (!nextMeta.showEraOrDate) delete next.eraOrDate;
-      if (!nextMeta.showChronology) delete next.chronologySortKey;
-      if (!nextMeta.showContinuity) {
+      if (!nextMeta.showLimitations && !hasExistingLimitations) delete next.limitations;
+      if (!nextMeta.showObjectives && !hasExistingObjectives) delete next.objectives;
+      if (!nextMeta.showEraOrDate && !hasExistingEraOrDate) delete next.eraOrDate;
+      if (!nextMeta.showChronology && !hasExistingChronology) delete next.chronologySortKey;
+      if (!nextMeta.showContinuity && !hasExistingContinuity) {
         delete next.continuityKind;
         delete next.resolutionStatus;
       }
@@ -388,9 +417,9 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
       }
     }
 
-    // 2. Parse chronology sort key only when visible for the active category.
+    // 2. Parse chronology sort key only when visible (native or preserved existing value).
     let parsedChronology: number | null = null;
-    if (categoryMeta.showChronology) {
+    if (showChronology) {
       const trimmedChrono = chronologyInput.trim();
       if (trimmedChrono !== '') {
         const num = Number(trimmedChrono);
@@ -404,17 +433,17 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
       }
     }
 
-    // 3. Enforce locked universeId and clean hidden category fields before validation.
+    // 3. Enforce locked universeId and clean ONLY genuinely unshown draft fields before validation.
     const effectiveForm: UniverseEntryFormInput = {
       ...form,
       universeId: universe.id,
       tags: mergedTags,
-      limitations: categoryMeta.showLimitations ? form.limitations : '',
-      objectives: categoryMeta.showObjectives ? form.objectives : '',
-      eraOrDate: categoryMeta.showEraOrDate ? form.eraOrDate : '',
-      chronologySortKey: categoryMeta.showChronology ? parsedChronology : null,
-      continuityKind: categoryMeta.showContinuity ? form.continuityKind : null,
-      resolutionStatus: categoryMeta.showContinuity ? form.resolutionStatus : null,
+      limitations: showLimitations ? form.limitations : '',
+      objectives: showObjectives ? form.objectives : '',
+      eraOrDate: showEraOrDate ? form.eraOrDate : '',
+      chronologySortKey: showChronology ? parsedChronology : null,
+      continuityKind: showContinuity ? form.continuityKind : null,
+      resolutionStatus: showContinuity ? form.resolutionStatus : null,
       parentEntryId: existing ? existing.parentEntryId : null,
       supersededByEntryId: existing ? existing.supersededByEntryId : null,
     };
@@ -791,19 +820,30 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
           </div>
 
           {/* Progressive Category-Specific Fields */}
-          {categoryMeta.showEraOrDate ||
-          categoryMeta.showChronology ||
-          categoryMeta.showLimitations ||
-          categoryMeta.showObjectives ||
-          categoryMeta.showContinuity ? (
+          {showEraOrDate ||
+          showChronology ||
+          showLimitations ||
+          showObjectives ||
+          showContinuity ? (
             <>
               <hr className="rule" />
               <div className="stack-md">
                 <span className="section-heading">{categoryMeta.label} Details</span>
 
-                {categoryMeta.showEraOrDate || categoryMeta.showChronology ? (
-                  <div className={categoryMeta.showEraOrDate && categoryMeta.showChronology ? 'form-grid-2' : 'stack-sm'}>
-                    {categoryMeta.showEraOrDate ? (
+                {hasPreservedOtherCategoryFields ? (
+                  <div className="notice-banner" role="note">
+                    <Info size={16} className="notice-banner__icon" aria-hidden="true" />
+                    <p className="body-muted">
+                      Previously populated fields from an earlier category or v1 migration are kept
+                      visible below so nothing is silently erased when you save. Clear them only if
+                      you intend to remove that data.
+                    </p>
+                  </div>
+                ) : null}
+
+                {showEraOrDate || showChronology ? (
+                  <div className={showEraOrDate && showChronology ? 'form-grid-2' : 'stack-sm'}>
+                    {showEraOrDate ? (
                       <div className="form-field">
                         <div className="form-field__head">
                           <label htmlFor="entry-era-date" className="meta-label">
@@ -829,7 +869,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
                       </div>
                     ) : null}
 
-                    {categoryMeta.showChronology ? (
+                    {showChronology ? (
                       <div className="form-field">
                         <label htmlFor="entry-chronology-key" className="meta-label">
                           Chronology Sort Key
@@ -861,7 +901,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
                   </div>
                 ) : null}
 
-                {categoryMeta.showLimitations ? (
+                {showLimitations ? (
                   <div className="form-field">
                     <label htmlFor="entry-limitations" className="meta-label">
                       Limitations &amp; Consequences
@@ -878,7 +918,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
                   </div>
                 ) : null}
 
-                {categoryMeta.showObjectives ? (
+                {showObjectives ? (
                   <div className="form-field">
                     <label htmlFor="entry-objectives" className="meta-label">
                       Objectives &amp; Influence
@@ -895,7 +935,7 @@ export function UniverseEntryEditorPage({ mode }: UniverseEntryEditorPageProps) 
                   </div>
                 ) : null}
 
-                {categoryMeta.showContinuity ? (
+                {showContinuity ? (
                   <div className="form-grid-2">
                     <div className="form-field">
                       <label htmlFor="entry-continuity-kind" className="meta-label">

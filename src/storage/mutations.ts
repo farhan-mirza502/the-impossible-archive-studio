@@ -824,8 +824,12 @@ export async function restoreMultipleFromTrash(
         }
 
         const activeRows = (storeSnap[entry.storeName] ?? []) as unknown as AnyEntityRecord[];
+        const trimmedExistingCode = existing.archiveCode.trim();
         const codeCollision = activeRows.find(
-          (r) => r.id !== existing.id && r.deletedAt === null && r.archiveCode === existing.archiveCode,
+          (r) =>
+            r.id !== existing.id &&
+            r.deletedAt === null &&
+            r.archiveCode.trim() === trimmedExistingCode,
         );
         if (codeCollision) {
           conflicts.push({

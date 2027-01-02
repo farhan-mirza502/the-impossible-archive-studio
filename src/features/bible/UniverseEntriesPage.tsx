@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Link, useParams } from 'react-router-dom';
 import {
   ArrowLeft,
@@ -11,7 +11,7 @@ import {
   X,
 } from 'lucide-react';
 import { EmptyState, ErrorState, LoadingState } from '@/components/StateViews';
-import type { ApprovalStatus, CanonStatus } from '@/domain/schemas';
+import type { ApprovalStatus, CanonStatus, UniverseEntryRecord } from '@/domain/schemas';
 import {
   DEFAULT_UNIVERSE_ENTRY_FILTERS,
   filterAndSortUniverseEntries,
@@ -33,6 +33,8 @@ import {
   ENTRY_SORT_OPTIONS,
 } from './universeEntryMeta';
 
+const EMPTY_ENTRIES: UniverseEntryRecord[] = [];
+
 export function UniverseEntriesPage() {
   const { universeId } = useParams();
   const snapState = useUniverseEntriesSnapshot(universeId);
@@ -40,6 +42,7 @@ export function UniverseEntriesPage() {
   const [filters, setFilters] = useState<UniverseEntryFilterCriteria>(
     DEFAULT_UNIVERSE_ENTRY_FILTERS,
   );
+  const deferredSearch = useDeferredValue(filters.search);
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [visibleLimit, setVisibleLimit] = useState(UNIVERSE_ENTRIES_PAGE_SIZE);
 
@@ -49,7 +52,7 @@ export function UniverseEntriesPage() {
   }, [universeId, filters]);
 
   const universe = snapState.data?.universe ?? null;
-  const allEntries = snapState.data?.entries ?? [];
+  const allEntries = snapState.data?.entries ?? EMPTY_ENTRIES;
   const trashedCount = snapState.data?.trashedCount ?? 0;
 
   const tags = useMemo(() => listUniverseEntryTags(allEntries), [allEntries]);
@@ -64,8 +67,13 @@ export function UniverseEntriesPage() {
 
   const filteredEntries = useMemo(
     () =>
-      universeId ? filterAndSortUniverseEntries(allEntries, universeId, filters) : [],
-    [allEntries, universeId, filters],
+      universeId
+        ? filterAndSortUniverseEntries(allEntries, universeId, {
+            ...filters,
+            search: deferredSearch,
+          })
+        : EMPTY_ENTRIES,
+    [allEntries, universeId, filters, deferredSearch],
   );
 
   const shownEntries = useMemo(
@@ -137,16 +145,16 @@ export function UniverseEntriesPage() {
               mythology, and continuity notes belonging to this universe.
             </p>
             <div className="card-actions">
-              <Link
-                id="btn-new-entry"
-                to={`/bible/${universe.id}/entries/new`}
-                className="btn btn--primary"
-                style={{ opacity: universe.deletedAt ? 0.55 : 1, pointerEvents: universe.deletedAt ? 'none' : 'auto' }}
-                aria-disabled={Boolean(universe.deletedAt)}
-              >
-                <Plus size={16} strokeWidth={1.9} aria-hidden="true" />
-                New Entry
-              </Link>
+              {!universe.deletedAt ? (
+                <Link
+                  id="btn-new-entry"
+                  to={`/bible/${universe.id}/entries/new`}
+                  className="btn btn--primary"
+                >
+                  <Plus size={16} strokeWidth={1.9} aria-hidden="true" />
+                  New Entry
+                </Link>
+              ) : null}
               {trashedCount > 0 ? (
                 <Link to="/system/trash" className="btn btn--ghost">
                   <Trash2 size={15} strokeWidth={1.65} aria-hidden="true" />

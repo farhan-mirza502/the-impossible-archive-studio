@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertTriangle,
@@ -87,7 +87,19 @@ export function UniverseEntryDetailPage() {
   const [revisions, setRevisions] = useState<RevisionSnapshotRecord[]>([]);
   const [revisionsError, setRevisionsError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   const [trashOpen, setTrashOpen] = useState(false);
+
+  // Reset transient banner/dialog state when navigating directly between sibling entries.
+  useEffect(() => {
+    const flash =
+      typeof (location.state as { flash?: unknown } | null)?.flash === 'string'
+        ? (location.state as { flash: string }).flash
+        : null;
+    setFeedback(flash ? { kind: 'ok', text: flash } : null);
+    setTrashOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [universeId, entryId]);
 
   const universe = detailState.data?.universe ?? null;
   const entry = detailState.data?.entry ?? null;
@@ -121,7 +133,8 @@ export function UniverseEntryDetailPage() {
   }, [entry?.id, entry?.revision]);
 
   const handleQuickCanonStatus = async (nextCanon: CanonStatus) => {
-    if (!entry || busy || entry.deletedAt !== null || entry.canonStatus === nextCanon) return;
+    if (!entry || busyRef.current || entry.deletedAt !== null || entry.canonStatus === nextCanon) return;
+    busyRef.current = true;
     setBusy(true);
     setFeedback(null);
     try {
@@ -140,12 +153,14 @@ export function UniverseEntryDetailPage() {
         text: err instanceof Error ? err.message : 'Unable to update canon status.',
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleQuickApprovalStatus = async (nextApproval: ApprovalStatus) => {
-    if (!entry || busy || entry.deletedAt !== null || entry.approvalStatus === nextApproval) return;
+    if (!entry || busyRef.current || entry.deletedAt !== null || entry.approvalStatus === nextApproval) return;
+    busyRef.current = true;
     setBusy(true);
     setFeedback(null);
     try {
@@ -164,12 +179,14 @@ export function UniverseEntryDetailPage() {
         text: err instanceof Error ? err.message : 'Unable to update editorial approval.',
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleConfirmMoveToTrash = async () => {
-    if (!entry || !universe || busy) return;
+    if (!entry || !universe || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setFeedback(null);
     try {
@@ -187,12 +204,14 @@ export function UniverseEntryDetailPage() {
         });
       }
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
 
   const handleRestore = async () => {
-    if (!entry || busy) return;
+    if (!entry || busyRef.current) return;
+    busyRef.current = true;
     setBusy(true);
     setFeedback(null);
     try {
@@ -210,6 +229,7 @@ export function UniverseEntryDetailPage() {
         text: err instanceof Error ? err.message : 'Unable to restore entry.',
       });
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };
@@ -743,19 +763,26 @@ export function UniverseEntryDetailPage() {
                 capture revision 1 here.
               </p>
             ) : (
-              <ul className="entry-list">
-                {revisions.map((rev) => (
-                  <li key={rev.id} className="entry-row">
-                    <History size={15} color="#B08A55" aria-hidden="true" />
-                    <div className="entry-row__body">
-                      <span className="entry-row__title break-anywhere">{rev.reason}</span>
-                      <span className="entry-row__sub font-mono">
-                        rev {rev.revision} · {formatUniverseDate(rev.createdAt)}
-                      </span>
-                    </div>
-                  </li>
-                ))}
-              </ul>
+              <>
+                <ul className="entry-list">
+                  {revisions.map((rev) => (
+                    <li key={rev.id} className="entry-row">
+                      <History size={15} color="#B08A55" aria-hidden="true" />
+                      <div className="entry-row__body">
+                        <span className="entry-row__title break-anywhere">{rev.reason}</span>
+                        <span className="entry-row__sub font-mono">
+                          rev {rev.revision} · {formatUniverseDate(rev.createdAt)}
+                        </span>
+                      </div>
+                    </li>
+                  ))}
+                </ul>
+                {revisions.length === 10 ? (
+                  <span className="form-field__hint">
+                    Showing the latest 10 snapshots. Open Revision History to inspect older versions.
+                  </span>
+                ) : null}
+              </>
             )}
           </section>
         </>
