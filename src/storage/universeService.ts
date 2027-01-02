@@ -714,13 +714,26 @@ export async function restoreUniverseRecordFromTrash(
 // Indexed, bounded queries (never scans full DB unnecessarily)
 // =============================================================================
 
+function clampListLimit(rawLimit: number | undefined, fallback: number): number {
+  const value = rawLimit ?? fallback;
+  if (!Number.isFinite(value)) return fallback;
+  return Math.max(0, Math.floor(value));
+}
+
 export async function listActiveUniverses(
   options?: { limit?: number; database?: TiaStudioDatabase },
 ): Promise<UniverseRecord[]> {
   const database = options?.database ?? db;
-  const limit = options?.limit ?? DEFAULT_UNIVERSE_LIST_LIMIT;
-  const rows = await database.universes.orderBy('updatedAt').reverse().toArray();
-  return rows.filter((r) => r.deletedAt === null).slice(0, limit);
+  const limit = clampListLimit(options?.limit, DEFAULT_UNIVERSE_LIST_LIMIT);
+  if (limit === 0) return [];
+  // Walks `updatedAt` in reverse order and stops once `limit` active rows are collected.
+  // IndexedDB cannot index `null`, so soft-deleted rows encountered before `limit` are skipped in-cursor.
+  return database.universes
+    .orderBy('updatedAt')
+    .reverse()
+    .filter((r) => r.deletedAt === null)
+    .limit(limit)
+    .toArray();
 }
 
 export async function listEntriesByUniverse(
@@ -732,14 +745,18 @@ export async function listEntriesByUniverse(
   },
 ): Promise<UniverseEntryRecord[]> {
   const database = options?.database ?? db;
-  const limit = options?.limit ?? DEFAULT_UNIVERSE_ENTRY_LIMIT;
-  const rows = await database.universeEntries.where('universeId').equals(universeId).toArray();
+  const limit = clampListLimit(options?.limit, DEFAULT_UNIVERSE_ENTRY_LIMIT);
+  if (limit === 0) return [];
+  const category = options?.category;
+  // Scoped strictly to `universeId` via its index; trashed/non-matching rows are filtered in-cursor.
+  // Sorting by `updatedAt` happens within that single-universe slice before slicing to `limit`
+  // so callers always receive the most recently updated entries (no compound [universeId+updatedAt] index).
+  const rows = await database.universeEntries
+    .where('universeId')
+    .equals(universeId)
+    .filter((r) => r.deletedAt === null && (!category || r.category === category))
+    .toArray();
   return rows
-    .filter(
-      (r) =>
-        r.deletedAt === null &&
-        (!options?.category || r.category === options.category),
-    )
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
     .slice(0, limit);
 }
@@ -749,7 +766,12 @@ export async function listTimelineEventsByUniverse(
   options?: { database?: TiaStudioDatabase },
 ): Promise<TimelinePartitions> {
   const database = options?.database ?? db;
-  const rows = await database.universeEntries.where('universeId').equals(universeId).toArray();
+  // Scoped via `universeId` index; non-timeline and trashed rows are skipped before materializing.
+  const rows = await database.universeEntries
+    .where('universeId')
+    .equals(universeId)
+    .filter((r) => r.deletedAt === null && r.category === 'timeline')
+    .toArray();
   return partitionTimelineEvents(rows, universeId);
 }
 
@@ -758,19 +780,29 @@ export async function listLinksByUniverse(
   options?: { limit?: number; database?: TiaStudioDatabase },
 ): Promise<UniverseLinkRecord[]> {
   const database = options?.database ?? db;
-  const limit = options?.limit ?? DEFAULT_UNIVERSE_LINK_LIMIT;
-  const [outgoing, allCross] = await Promise.all([
-    database.universeLinks.where('universeId').equals(universeId).toArray(),
-    database.universeLinks.toArray(),
+  const limit = clampListLimit(options?.limit, DEFAULT_UNIVERSE_LINK_LIMIT);
+  if (limit === 0) return [];
+  // Outgoing links use the `universeId` index; incoming cross-universe links use the
+  // `targetUniverseId` index (which automatically omits `null` intra-universe links in IndexedDB).
+  // Sorting the merged union by `updatedAt` before slicing ensures accurate recency order.
+  const [outgoing, incomingCross] = await Promise.all([
+    database.universeLinks
+      .where('universeId')
+      .equals(universeId)
+      .filter((r) => r.deletedAt === null)
+      .toArray(),
+    database.universeLinks
+      .where('targetUniverseId')
+      .equals(universeId)
+      .filter((r) => r.deletedAt === null)
+      .toArray(),
   ]);
   const byId = new Map<string, UniverseLinkRecord>();
   for (const row of outgoing) {
-    if (row.deletedAt === null) byId.set(row.id, row);
+    byId.set(row.id, row);
   }
-  for (const row of allCross) {
-    if (row.deletedAt === null && row.targetUniverseId === universeId) {
-      byId.set(row.id, row);
-    }
+  for (const row of incomingCross) {
+    byId.set(row.id, row);
   }
   return Array.from(byId.values())
     .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt))
@@ -783,21 +815,23 @@ export async function listLinksForRecord(
   options?: { limit?: number; database?: TiaStudioDatabase },
 ): Promise<{ outgoing: UniverseLinkRecord[]; incoming: UniverseLinkRecord[] }> {
   const database = options?.database ?? db;
-  const limit = options?.limit ?? DEFAULT_UNIVERSE_LINK_LIMIT;
-  const [outRows, inRows] = await Promise.all([
+  const limit = clampListLimit(options?.limit, DEFAULT_UNIVERSE_LINK_LIMIT);
+  if (limit === 0) return { outgoing: [], incoming: [] };
+  const [outgoing, incoming] = await Promise.all([
     database.universeLinks
       .where('[sourceEntityType+sourceId]')
       .equals([entityType, entityId])
+      .filter((r) => r.deletedAt === null)
+      .limit(limit)
       .toArray(),
     database.universeLinks
       .where('[targetEntityType+targetId]')
       .equals([entityType, entityId])
+      .filter((r) => r.deletedAt === null)
+      .limit(limit)
       .toArray(),
   ]);
-  return {
-    outgoing: outRows.filter((r) => r.deletedAt === null).slice(0, limit),
-    incoming: inRows.filter((r) => r.deletedAt === null).slice(0, limit),
-  };
+  return { outgoing, incoming };
 }
 
 function formatStorageError(err: unknown): string {

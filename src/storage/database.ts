@@ -41,7 +41,7 @@ export const V2_STORE_DEFINITIONS = {
   universeEntries:
     'id, archiveCode, universeId, category, canonStatus, approvalStatus, parentEntryId, chronologySortKey, updatedAt, deletedAt',
   universeLinks:
-    'id, archiveCode, universeId, [sourceEntityType+sourceId], [targetEntityType+targetId], relationType, canonStatus, updatedAt, deletedAt',
+    'id, archiveCode, universeId, targetUniverseId, [sourceEntityType+sourceId], [targetEntityType+targetId], relationType, canonStatus, updatedAt, deletedAt',
   characters: 'id, archiveCode, approvalStatus, name, updatedAt, deletedAt',
   scripts: 'id, archiveCode, episodeId, approvalStatus, updatedAt, deletedAt',
   episodes: 'id, archiveCode, stage, approvalStatus, targetPublishDate, updatedAt, deletedAt',

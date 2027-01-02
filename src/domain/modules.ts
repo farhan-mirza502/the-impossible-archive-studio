@@ -222,7 +222,7 @@ export const STUDIO_MODULES: readonly StudioModuleDefinition[] = [
     implementedInStage1: true,
     navPlacement: 'drawer',
     capabilities: [
-      'Complete 12-store SHA-256 verified JSON backup export',
+      'Complete 14-store SHA-256 verified JSON backup export',
       'Zero-write import validation, preview & conflict detection',
       'Revision history timeline, vertical diff & safe restore',
       'Soft-delete Trash recovery & confirmed permanent deletion',

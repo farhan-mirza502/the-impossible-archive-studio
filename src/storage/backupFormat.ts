@@ -1055,7 +1055,7 @@ export function checkDuplicateArchiveCodes(
 }
 
 /**
- * Computes a deterministic SHA-256 fingerprint across all 12 stores, sorting
+ * Computes a deterministic SHA-256 fingerprint across all 14 stores, sorting
  * each store's records by primary key so iteration order never causes false drift.
  */
 export async function computeDatabaseSnapshotDigest(

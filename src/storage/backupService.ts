@@ -205,7 +205,7 @@ function simulateCandidateEntityStores(
 }
 
 /**
- * Reads all 12 stores in a single consistent read-only Dexie transaction and
+ * Reads all 14 stores in a single consistent read-only Dexie transaction and
  * builds a canonical, SHA-256 integrity-verified backup envelope.
  *
  * Strictly read-only: NEVER mutates `studioMeta`. Call
@@ -960,7 +960,7 @@ export async function validateAndPreviewBackup(
 
 /**
  * Executes a validated backup import inside a SINGLE atomic Dexie read-write
- * transaction spanning all 12 stores.
+ * transaction spanning all 14 stores.
  *
  * Guarantees:
  * - Never runs if preview.canImport is false, mode is blocked, or confirmation is missing.

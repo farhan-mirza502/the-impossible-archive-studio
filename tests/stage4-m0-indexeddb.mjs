@@ -688,9 +688,72 @@ async function main() {
         }, { database: uDb });
         check('Explicit cross-universe link succeeds', lnkCross.created === true);
 
-        // Bidirectional lookup
+        // targetUniverseId index exists and listLinksByUniverse retrieves incoming cross-universe links via index (no full-table scan)
+        const hasTargetUniverseIndex = uDb.universeLinks.schema.indexes.some((idx) => idx.name === 'targetUniverseId');
+        check('v2 universeLinks store defines targetUniverseId index', hasTargetUniverseIndex);
+        const origLinksToArray = uDb.universeLinks.toArray.bind(uDb.universeLinks);
+        let fullTableScanCalled = false;
+        uDb.universeLinks.toArray = (...args) => {
+          fullTableScanCalled = true;
+          return origLinksToArray(...args);
+        };
+        const whereCalls = [];
+        const origLinksWhere = uDb.universeLinks.where.bind(uDb.universeLinks);
+        uDb.universeLinks.where = (indexOrCrit) => {
+          whereCalls.push(indexOrCrit);
+          return origLinksWhere(indexOrCrit);
+        };
+        let betaLinks = [];
+        let betaLinksZero = [];
+        let alphaLinksLimited = [];
+        try {
+          betaLinks = await T.listLinksByUniverse(uB.record.id, { database: uDb });
+          betaLinksZero = await T.listLinksByUniverse(uB.record.id, { limit: 0, database: uDb });
+          alphaLinksLimited = await T.listLinksByUniverse(uA.record.id, { limit: 1, database: uDb });
+        } finally {
+          uDb.universeLinks.toArray = origLinksToArray;
+          uDb.universeLinks.where = origLinksWhere;
+        }
+        check(
+          'listLinksByUniverse returns incoming cross-universe link via targetUniverseId index without full-table scan',
+          !fullTableScanCalled &&
+            whereCalls.includes('universeId') &&
+            whereCalls.includes('targetUniverseId') &&
+            betaLinks.length === 1 &&
+            betaLinks[0].id === lnkCross.record.id &&
+            betaLinksZero.length === 0 &&
+            alphaLinksLimited.length === 1
+        );
+
+        // Bidirectional lookup & limits
         const biLinks = await T.listLinksForRecord('universe_entry', locCity.record.id, { database: uDb });
-        check('Bidirectional lookup returns incoming associated_with link', biLinks.incoming.length === 1 && biLinks.incoming[0].id === lnkSym.record.id);
+        const biLinksZero = await T.listLinksForRecord('universe_entry', locCity.record.id, { limit: 0, database: uDb });
+        const biLinksOne = await T.listLinksForRecord('universe_entry', locCountry.record.id, { limit: 1, database: uDb });
+        check(
+          'Bidirectional lookup returns incoming associated_with link and respects limits',
+          biLinks.incoming.length === 1 &&
+            biLinks.incoming[0].id === lnkSym.record.id &&
+            biLinksZero.outgoing.length === 0 &&
+            biLinksZero.incoming.length === 0 &&
+            biLinksOne.outgoing.length === 1
+        );
+
+        // listActiveUniverses & listEntriesByUniverse limit checks
+        const unvAll = await T.listActiveUniverses({ limit: 10, database: uDb });
+        const unvTopOne = await T.listActiveUniverses({ limit: 1, database: uDb });
+        const unvZero = await T.listActiveUniverses({ limit: 0, database: uDb });
+        const entLocLimited = await T.listEntriesByUniverse(uA.record.id, { category: 'location', limit: 2, database: uDb });
+        const entZero = await T.listEntriesByUniverse(uA.record.id, { limit: 0, database: uDb });
+        check(
+          'listActiveUniverses and listEntriesByUniverse enforce bounded limits cleanly',
+          unvAll.length === 2 &&
+            unvTopOne.length === 1 &&
+            unvTopOne[0].id === unvAll[0].id &&
+            unvZero.length === 0 &&
+            entLocLimited.length === 2 &&
+            entLocLimited.every((e) => e.category === 'location' && e.universeId === uA.record.id) &&
+            entZero.length === 0
+        );
 
         // Supersedes link cycle blocked
         await T.createUniverseLink({ ...baseLink, archiveCode: 'LNK-007', targetEntityType: 'universe_entry', targetId: locCity.record.id, relationType: 'supersedes' }, { database: uDb });
