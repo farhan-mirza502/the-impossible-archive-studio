@@ -278,7 +278,9 @@ export function SystemPage() {
 
   const totalEntityRecords = overview.data
     ? overview.data.counts.ideas +
+      overview.data.counts.universes +
       overview.data.counts.universeEntries +
+      overview.data.counts.universeLinks +
       overview.data.counts.characters +
       overview.data.counts.scripts +
       overview.data.counts.episodes +
@@ -298,7 +300,9 @@ export function SystemPage() {
   const perStoreCounts = overview.data
     ? {
         ideas: overview.data.counts.ideas,
+        universes: overview.data.counts.universes,
         universeEntries: overview.data.counts.universeEntries,
+        universeLinks: overview.data.counts.universeLinks,
         characters: overview.data.counts.characters,
         scripts: overview.data.counts.scripts,
         episodes: overview.data.counts.episodes,
@@ -407,8 +411,9 @@ export function SystemPage() {
               <span className="badge badge--brass">SHA-256 · v1</span>
             </div>
             <p className="body-muted">
-              Exports all 12 local stores into a single deterministic, versioned JSON file with a
-              cryptographic SHA-256 integrity hash. Nothing leaves your device.
+              Exports all {ALL_STORE_NAMES.length} local stores into a single deterministic,
+              versioned JSON file with a cryptographic SHA-256 integrity hash. Nothing leaves your
+              device.
             </p>
 
             {perStoreCounts ? (

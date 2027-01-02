@@ -3,7 +3,9 @@ import type { WorkflowStage } from '@/domain/workflow';
 
 export interface StudioCounts {
   ideas: number;
+  universes: number;
   universeEntries: number;
+  universeLinks: number;
   characters: number;
   scripts: number;
   episodes: number;

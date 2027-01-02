@@ -11,7 +11,13 @@ import type {
   StudioOverviewSnapshot,
   WorkflowStageCounts,
 } from './adapter';
-import { DATABASE_NAME, db } from './database';
+import {
+  DATABASE_NAME,
+  clearDatabaseUpgradeState,
+  db,
+  getDatabaseUpgradeState,
+  subscribeDatabaseUpgradeState,
+} from './database';
 
 function emptyWorkflowCounts(): WorkflowStageCounts {
   return Object.fromEntries(WORKFLOW_STAGES.map((stage) => [stage, 0])) as WorkflowStageCounts;
@@ -22,6 +28,8 @@ function isActiveRecord(record: { deletedAt?: string | null }): boolean {
 }
 
 function formatError(err: unknown): string {
+  const upgrade = getDatabaseUpgradeState();
+  if (upgrade.message) return upgrade.message;
   if (err instanceof Error && err.message) return err.message;
   return 'Unable to access local browser storage (IndexedDB).';
 }
@@ -29,7 +37,17 @@ function formatError(err: unknown): string {
 export async function ensureStudioMeta(): Promise<StudioMetaRecord> {
   return db.transaction('rw', db.studioMeta, async () => {
     const existing = await db.studioMeta.get('primary');
-    if (existing) return existing;
+    if (existing) {
+      if (existing.schemaVersion !== ARCHIVE_SCHEMA_VERSION) {
+        const updated: StudioMetaRecord = {
+          ...existing,
+          schemaVersion: ARCHIVE_SCHEMA_VERSION,
+        };
+        await db.studioMeta.put(updated);
+        return updated;
+      }
+      return existing;
+    }
 
     const initial: StudioMetaRecord = {
       key: 'primary',
@@ -105,7 +123,9 @@ export async function requestPersistentStorage(): Promise<boolean | null> {
 export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
   const [
     ideas,
+    universes,
     universeEntries,
+    universeLinks,
     characters,
     scripts,
     episodes,
@@ -119,7 +139,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
     health,
   ] = await Promise.all([
     db.ideas.toArray(),
+    db.universes.toArray(),
     db.universeEntries.toArray(),
+    db.universeLinks.toArray(),
     db.characters.toArray(),
     db.scripts.toArray(),
     db.episodes.toArray(),
@@ -134,7 +156,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
   ]);
 
   const activeIdeas = ideas.filter(isActiveRecord);
+  const activeUniverses = universes.filter(isActiveRecord);
   const activeBible = universeEntries.filter(isActiveRecord);
+  const activeLinks = universeLinks.filter(isActiveRecord);
   const activeCharacters = characters.filter(isActiveRecord);
   const activeScripts = scripts.filter(isActiveRecord);
   const activeEpisodes = episodes.filter(isActiveRecord);
@@ -145,7 +169,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
 
   const trashedRecords =
     ideas.length - activeIdeas.length +
+    (universes.length - activeUniverses.length) +
     (universeEntries.length - activeBible.length) +
+    (universeLinks.length - activeLinks.length) +
     (characters.length - activeCharacters.length) +
     (scripts.length - activeScripts.length) +
     (episodes.length - activeEpisodes.length) +
@@ -211,7 +237,9 @@ export async function readOverviewSnapshot(): Promise<StudioOverviewSnapshot> {
 
   const counts: StudioCounts = {
     ideas: activeIdeas.length,
+    universes: activeUniverses.length,
     universeEntries: activeBible.length,
+    universeLinks: activeLinks.length,
     characters: activeCharacters.length,
     scripts: activeScripts.length,
     episodes: activeEpisodes.length,
@@ -257,7 +285,25 @@ export function useStudioOverview(): AsyncState<StudioOverviewSnapshot> {
 
   const retry = useCallback(() => {
     setQueryError(null);
+    clearDatabaseUpgradeState();
+    try {
+      if (!db.isOpen()) {
+        void db.open().catch((err: unknown) => {
+          setQueryError(formatError(err));
+        });
+      }
+    } catch (err) {
+      setQueryError(formatError(err));
+    }
     setAttempt((n) => n + 1);
+  }, []);
+
+  useEffect(() => {
+    return subscribeDatabaseUpgradeState((state) => {
+      if (state.message) {
+        setQueryError(state.message);
+      }
+    });
   }, []);
 
   useEffect(() => {

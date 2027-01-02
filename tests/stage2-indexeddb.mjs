@@ -313,7 +313,7 @@ async function main() {
         check('exportBackupEnvelope is strictly read-only (does NOT write lastBackupAt)',
           emptyExp.envelope.totalRecords === 0 &&
           emptyExp.envelope.integrity.algorithm === 'SHA-256' &&
-          Object.keys(emptyExp.envelope.stores).length === 12 &&
+          Object.keys(emptyExp.envelope.stores).length === 14 &&
           /^[a-f0-9]{64}$/.test(emptyExp.databaseSnapshotDigest) &&
           metaAfterReadOnlyExport === undefined
         );

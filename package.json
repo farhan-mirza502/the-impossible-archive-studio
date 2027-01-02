@@ -14,7 +14,8 @@
     "test:ideas:idb": "node tests/stage3-ideas-indexeddb.mjs",
     "test:assets": "node --test tests/assetsFunction.test.mjs",
     "test:recovery": "node --test tests/recoveryFallback.test.mjs",
-    "test": "npm run test:schemas && npm run test:backup && npm run test:idb && npm run test:ideas && npm run test:ideas:idb && npm run test:assets && npm run test:recovery",
+    "test:m0": "node tests/stage4-m0-indexeddb.mjs",
+    "test": "npm run test:schemas && npm run test:backup && npm run test:idb && npm run test:ideas && npm run test:ideas:idb && npm run test:assets && npm run test:recovery && npm run test:m0",
     "preview": "vite preview"
   },
   "dependencies": {

@@ -86,7 +86,7 @@ describe('createBackupEnvelope & verifyBackupIntegrity', () => {
 
     assert.equal(envelope.format, 'tia-studio-backup');
     assert.equal(envelope.formatVersion, 1);
-    assert.equal(envelope.schemaVersion, 1);
+    assert.equal(envelope.schemaVersion, 2);
     assert.equal(envelope.totalRecords, 1);
     assert.equal(envelope.storeCounts.ideas, 1);
     assert.equal(envelope.integrity.algorithm, 'SHA-256');

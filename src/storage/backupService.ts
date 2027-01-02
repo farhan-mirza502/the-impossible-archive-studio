@@ -1,4 +1,8 @@
-import { ARCHIVE_SCHEMA_VERSION, type StudioMetaRecord } from '@/domain/schemas';
+import {
+  ARCHIVE_SCHEMA_VERSION,
+  LEGACY_ARCHIVE_SCHEMA_VERSION_V1,
+  type StudioMetaRecord,
+} from '@/domain/schemas';
 import {
   BACKUP_CANONICALIZATION,
   BACKUP_FORMAT_ID,
@@ -12,9 +16,11 @@ import {
   canonicalizeJson,
   checkDuplicateArchiveCodes,
   checkRelationshipIntegrity,
+  checkUniverseStructuralIntegrity,
   computeDatabaseSnapshotDigest,
   createBackupEnvelope,
   hasDangerousKey,
+  migrateBackupV1ToV2,
   validateRecordSafety,
   verifyBackupIntegrity,
   type BackupEnvelope,
@@ -22,6 +28,8 @@ import {
   type BackupStoresData,
   type DuplicateArchiveCodeIssue,
   type RelationshipIssue,
+  type StructuralIntegrityIssue,
+  type V1BackupMigrationResult,
 } from './backupFormat';
 import { db, type TiaStudioDatabase } from './database';
 import {
@@ -29,6 +37,8 @@ import {
   ENTITY_STORE_NAMES,
   STORE_LABELS,
   STORE_SCHEMAS,
+  V1_ALL_STORE_NAMES,
+  V1_STORE_SCHEMAS,
   getEntityTypeByStore,
   getStorePrimaryKey,
   type AllStoreName,
@@ -73,6 +83,9 @@ export interface BackupImportPreview {
   exportedAt: string | null;
   appVersion: string | null;
   schemaVersion: number | null;
+  migratedFromSchemaVersion: number | null;
+  originalDigest: string | null;
+  migratedUniverse: V1BackupMigrationResult['migratedUniverse'];
   formatVersion: number | null;
   integrityValid: boolean;
   storeCounts: BackupStoreCounts | null;
@@ -81,6 +94,7 @@ export interface BackupImportPreview {
   fatalErrors: string[];
   warnings: string[];
   relationshipIssues: RelationshipIssue[];
+  structuralIssues: StructuralIntegrityIssue[];
   duplicateArchiveCodes: DuplicateArchiveCodeIssue[];
   conflicts: ConflictDetail[];
   newRecordsCount: number;
@@ -205,7 +219,7 @@ export async function exportBackupEnvelope(
   },
 ): Promise<ExportBackupResult> {
   return withStorageLock('backup export', async () => {
-    options?.onProgress?.('Reading all 12 local stores consistently…');
+    options?.onProgress?.(`Reading all ${ALL_STORE_NAMES.length} local stores consistently…`);
 
     const stores = await database.transaction('r', getAllDexieTables(database), async () => {
       const result = {} as BackupStoresData;
@@ -355,6 +369,9 @@ export async function validateAndPreviewBackup(
     exportedAt: null,
     appVersion: null,
     schemaVersion: null,
+    migratedFromSchemaVersion: null,
+    originalDigest: null,
+    migratedUniverse: null,
     formatVersion: null,
     integrityValid: false,
     storeCounts: null,
@@ -363,6 +380,7 @@ export async function validateAndPreviewBackup(
     fatalErrors: [error],
     warnings: [],
     relationshipIssues: [],
+    structuralIssues: [],
     duplicateArchiveCodes: [],
     conflicts: [],
     newRecordsCount: 0,
@@ -425,6 +443,11 @@ export async function validateAndPreviewBackup(
     );
   }
 
+  const isV1Backup = root.schemaVersion === LEGACY_ARCHIVE_SCHEMA_VERSION_V1;
+  const expectedStoreNames: readonly AllStoreName[] = isV1Backup
+    ? V1_ALL_STORE_NAMES
+    : ALL_STORE_NAMES;
+
   if (typeof root.exportedAt !== 'string' || Number.isNaN(Date.parse(root.exportedAt))) {
     fatalErrors.push('Backup exportedAt timestamp is missing or invalid.');
   }
@@ -448,7 +471,7 @@ export async function validateAndPreviewBackup(
   if (!rawStores || typeof rawStores !== 'object' || Array.isArray(rawStores)) {
     fatalErrors.push('Backup "stores" payload is missing or invalid.');
   } else {
-    for (const storeName of ALL_STORE_NAMES) {
+    for (const storeName of expectedStoreNames) {
       if (!Object.prototype.hasOwnProperty.call(rawStores, storeName)) {
         fatalErrors.push(`Required store "${storeName}" is missing from backup.`);
       } else if (!Array.isArray(rawStores[storeName])) {
@@ -456,7 +479,7 @@ export async function validateAndPreviewBackup(
       }
     }
     for (const extraKey of Object.keys(rawStores)) {
-      if (!(ALL_STORE_NAMES as readonly string[]).includes(extraKey)) {
+      if (!(expectedStoreNames as readonly string[]).includes(extraKey)) {
         warnings.push(`Unknown store "${extraKey}" present in backup will be ignored.`);
       }
     }
@@ -474,23 +497,25 @@ export async function validateAndPreviewBackup(
     };
   }
 
-  const storesTyped = {} as BackupStoresData;
-  const computedCounts = emptyStoreCounts();
-  let computedTotal = 0;
+  // Validate records strictly against their declared schema version (v1 or v2)
+  const parsedStores = {} as Partial<BackupStoresData>;
+  const rawCounts = emptyStoreCounts();
+  let rawTotal = 0;
 
-  for (const storeName of ALL_STORE_NAMES) {
+  for (const storeName of expectedStoreNames) {
     const arr = (rawStores as Record<string, unknown[]>)[storeName];
     if (arr.length > MAX_RECORDS_PER_STORE) {
       fatalErrors.push(
         `Store "${storeName}" contains ${arr.length} records (exceeds ${MAX_RECORDS_PER_STORE} limit).`,
       );
     }
-    computedCounts[storeName] = arr.length;
-    computedTotal += arr.length;
-    storesTyped[storeName] = [];
+    rawCounts[storeName] = arr.length;
+    rawTotal += arr.length;
+    parsedStores[storeName] = [];
 
     const seenKeys = new Set<string>();
-    const schema = STORE_SCHEMAS[storeName];
+    const schema = isV1Backup ? V1_STORE_SCHEMAS[storeName] : STORE_SCHEMAS[storeName];
+    if (!schema) continue;
 
     for (let i = 0; i < arr.length; i += 1) {
       const item = arr[i];
@@ -552,52 +577,53 @@ export async function validateAndPreviewBackup(
         continue;
       }
       seenKeys.add(pk);
-      storesTyped[storeName].push(validatedObj);
+      parsedStores[storeName]!.push(validatedObj);
     }
   }
 
-  if (computedTotal > MAX_TOTAL_RECORDS) {
+  if (rawTotal > MAX_TOTAL_RECORDS) {
     fatalErrors.push(
-      `Backup contains ${computedTotal} total records (exceeds ${MAX_TOTAL_RECORDS} limit).`,
+      `Backup contains ${rawTotal} total records (exceeds ${MAX_TOTAL_RECORDS} limit).`,
     );
   }
 
-  // Verify declared counts match actual array lengths
+  // Verify declared counts match actual array lengths in the ORIGINAL payload
   const declaredCounts = root.storeCounts as Record<string, unknown> | undefined;
   if (!declaredCounts || typeof declaredCounts !== 'object' || Array.isArray(declaredCounts)) {
     fatalErrors.push('Backup storeCounts metadata is missing.');
   } else {
-    for (const storeName of ALL_STORE_NAMES) {
-      if (declaredCounts[storeName] !== computedCounts[storeName]) {
+    for (const storeName of expectedStoreNames) {
+      if (declaredCounts[storeName] !== rawCounts[storeName]) {
         fatalErrors.push(
-          `Count mismatch for "${storeName}": declared ${String(declaredCounts[storeName])}, found ${computedCounts[storeName]}.`,
+          `Count mismatch for "${storeName}": declared ${String(declaredCounts[storeName])}, found ${rawCounts[storeName]}.`,
         );
       }
     }
   }
-  if (root.totalRecords !== computedTotal) {
+  if (root.totalRecords !== rawTotal) {
     fatalErrors.push(
-      `Total record count mismatch: declared ${String(root.totalRecords)}, found ${computedTotal}.`,
+      `Total record count mismatch: declared ${String(root.totalRecords)}, found ${rawTotal}.`,
     );
   }
 
   // Build raw envelope for cryptographic hash check using the ORIGINAL parsed store arrays
-  // so hash verification detects even invalid or subtly tampered records!
+  // BEFORE any Zod defaults or v1 → v2 migration runs!
+  const originalDigest = String(integrityRaw?.digest ?? '');
   const rawEnvelopeForHash: BackupEnvelope = {
     format: root.format as typeof BACKUP_FORMAT_ID,
     formatVersion: root.formatVersion as typeof BACKUP_FORMAT_VERSION,
     appVersion: String(root.appVersion),
     schemaVersion: Number(root.schemaVersion),
     exportedAt: String(root.exportedAt),
-    storeCounts: (declaredCounts as BackupStoreCounts) ?? computedCounts,
+    storeCounts: (declaredCounts as BackupStoreCounts) ?? rawCounts,
     totalRecords: Number(root.totalRecords),
     stores: Object.fromEntries(
-      ALL_STORE_NAMES.map((name) => [name, (rawStores as Record<string, Record<string, unknown>[]>)[name]]),
+      expectedStoreNames.map((name) => [name, (rawStores as Record<string, Record<string, unknown>[]>)[name]]),
     ) as BackupStoresData,
     integrity: {
       algorithm: BACKUP_INTEGRITY_ALGORITHM,
       canonicalization: BACKUP_CANONICALIZATION,
-      digest: String(integrityRaw?.digest ?? ''),
+      digest: originalDigest,
     },
   };
 
@@ -620,7 +646,8 @@ export async function validateAndPreviewBackup(
     );
   }
 
-  // Check relationship integrity & conflicts against existing local database (read-only)
+  // Read existing local database (read-only) before v1 migration so collision-safe
+  // legacy container IDs/codes check BOTH active and soft-deleted local universes.
   let existingStores = {} as BackupStoresData;
   let existingDbTotalRecords = 0;
   let databaseSnapshotDigest: string | null = null;
@@ -646,6 +673,51 @@ export async function validateAndPreviewBackup(
     warnings.push('IndexedDB is unavailable; local conflict preview could not be computed.');
   }
 
+  // Run pure v1 → v2 migration STRICTLY AFTER raw SHA-256 verification & v1 validation pass.
+  let storesTyped: BackupStoresData;
+  let migratedFromSchemaVersion: number | null = null;
+  let migratedUniverse: V1BackupMigrationResult['migratedUniverse'] = null;
+
+  if (isV1Backup && integrityValid && fatalErrors.length === 0) {
+    const migration = migrateBackupV1ToV2(
+      parsedStores,
+      originalDigest,
+      existingStores.universes ?? [],
+    );
+    storesTyped = migration.stores;
+    migratedFromSchemaVersion = LEGACY_ARCHIVE_SCHEMA_VERSION_V1;
+    migratedUniverse = migration.migratedUniverse;
+    warnings.push(...migration.warnings);
+
+    // Re-validate migrated v2 records against v2 schemas as a final guard
+    for (const storeName of ['universes', 'universeEntries', 'universeLinks'] as const) {
+      const v2Schema = STORE_SCHEMAS[storeName];
+      const rows = storesTyped[storeName];
+      for (let i = 0; i < rows.length; i += 1) {
+        const checked = v2Schema.safeParse(rows[i]);
+        if (!checked.success) {
+          const issue = checked.error.issues[0];
+          fatalErrors.push(
+            `Migrated ${storeName} record #${i + 1} failed v2 validation: ${issue?.message ?? 'invalid record.'}`,
+          );
+        } else {
+          rows[i] = checked.data as Record<string, unknown>;
+        }
+      }
+    }
+  } else {
+    storesTyped = Object.fromEntries(
+      ALL_STORE_NAMES.map((name) => [name, parsedStores[name] ?? []]),
+    ) as BackupStoresData;
+  }
+
+  const computedCounts = emptyStoreCounts();
+  let computedTotal = 0;
+  for (const storeName of ALL_STORE_NAMES) {
+    computedCounts[storeName] = storesTyped[storeName].length;
+    computedTotal += storesTyped[storeName].length;
+  }
+
   const duplicateArchiveCodes = checkDuplicateArchiveCodes(storesTyped);
   if (duplicateArchiveCodes.length > 0) {
     fatalErrors.push(
@@ -656,6 +728,8 @@ export async function validateAndPreviewBackup(
   const relationshipIssues = checkRelationshipIntegrity(storesTyped);
   const activeMissingIssues = relationshipIssues.filter((i) => i.kind === 'missing' && !i.sourceDeleted);
   const activeTrashedIssues = relationshipIssues.filter((i) => i.kind === 'trashed' && !i.sourceDeleted);
+  const activeSelfIssues = relationshipIssues.filter((i) => i.kind === 'self_reference' && !i.sourceDeleted);
+  const activeCrossIssues = relationshipIssues.filter((i) => i.kind === 'cross_universe' && !i.sourceDeleted);
   const trashedOrphanIssues = relationshipIssues.filter((i) => i.kind === 'missing' && i.sourceDeleted);
 
   if (activeMissingIssues.length > 0) {
@@ -668,10 +742,69 @@ export async function validateAndPreviewBackup(
       `${activeTrashedIssues.length} active ${activeTrashedIssues.length === 1 ? 'record references an item' : 'records reference items'} currently in Trash inside the backup. Restore or remove the trashed reference before importing.`,
     );
   }
+  if (activeSelfIssues.length > 0) {
+    fatalErrors.push(
+      `${activeSelfIssues.length} invalid self-referencing ${activeSelfIssues.length === 1 ? 'relationship' : 'relationships'} found inside the backup.`,
+    );
+  }
+  if (activeCrossIssues.length > 0) {
+    fatalErrors.push(
+      `${activeCrossIssues.length} invalid cross-universe ${activeCrossIssues.length === 1 ? 'relationship' : 'relationships'} found inside the backup.`,
+    );
+  }
   if (trashedOrphanIssues.length > 0) {
     warnings.push(
       `${trashedOrphanIssues.length} trashed ${trashedOrphanIssues.length === 1 ? 'record references a' : 'records reference'} missing IDs. Importing keeps them in Trash; restoring them later will remain blocked until resolved.`,
     );
+  }
+
+  const structuralIssues = checkUniverseStructuralIntegrity(storesTyped);
+  if (structuralIssues.length > 0) {
+    fatalErrors.push(
+      `${structuralIssues.length} structural integrity ${structuralIssues.length === 1 ? 'issue' : 'issues'} detected inside the backup: ${structuralIssues[0].message}`,
+    );
+  }
+
+  // Warn on trashed-vs-active/trashed archiveCode overlaps (never drop records)
+  if (typeof indexedDB !== 'undefined') {
+    let trashedCodeOverlapCount = 0;
+    for (const storeName of ENTITY_STORE_NAMES) {
+      const localCodes = new Set(
+        (existingStores[storeName] ?? [])
+          .map((r) => (typeof r.archiveCode === 'string' ? r.archiveCode.trim() : ''))
+          .filter(Boolean),
+      );
+      const localIds = new Set((existingStores[storeName] ?? []).map((r) => String(r.id)));
+      for (const incoming of storesTyped[storeName]) {
+        if (typeof incoming.deletedAt !== 'string') continue;
+        const code = typeof incoming.archiveCode === 'string' ? incoming.archiveCode.trim() : '';
+        if (code && !localIds.has(String(incoming.id)) && localCodes.has(code)) {
+          trashedCodeOverlapCount += 1;
+        }
+      }
+    }
+    if (trashedCodeOverlapCount > 0) {
+      warnings.push(
+        `${trashedCodeOverlapCount} trashed ${trashedCodeOverlapCount === 1 ? 'record shares' : 'records share'} an archive code with an existing local record; restoring from Trash will remain blocked until resolved.`,
+      );
+    }
+
+    if (isV1Backup) {
+      const localEntriesById = new Map(
+        (existingStores.universeEntries ?? []).map((r) => [String(r.id), r]),
+      );
+      let v1OverwriteCount = 0;
+      for (const incoming of storesTyped.universeEntries) {
+        if (localEntriesById.has(String(incoming.id))) {
+          v1OverwriteCount += 1;
+        }
+      }
+      if (v1OverwriteCount > 0) {
+        warnings.push(
+          `${v1OverwriteCount} legacy v1 Universe Bible ${v1OverwriteCount === 1 ? 'entry matches' : 'entries match'} an existing local record by ID. "Merge — Overwrite" would reset canonStatus to Provisional (preserving the local version in Revisions first).`,
+        );
+      }
+    }
   }
 
   const blockedByMode = emptyBlockedByMode();
@@ -694,6 +827,8 @@ export async function validateAndPreviewBackup(
       const postRelIssues = checkRelationshipIntegrity(candidateStores).filter((i) => !i.sourceDeleted);
       const postMissing = postRelIssues.filter((i) => i.kind === 'missing');
       const postTrashed = postRelIssues.filter((i) => i.kind === 'trashed');
+      const postSelf = postRelIssues.filter((i) => i.kind === 'self_reference');
+      const postCross = postRelIssues.filter((i) => i.kind === 'cross_universe');
       if (postMissing.length > 0) {
         blockedByMode[candidateMode].push(
           `${postMissing.length} active ${postMissing.length === 1 ? 'record would reference a missing ID' : 'records would reference missing IDs'} in ${candidateMode}: ${postMissing[0].message}`,
@@ -702,6 +837,22 @@ export async function validateAndPreviewBackup(
       if (postTrashed.length > 0) {
         blockedByMode[candidateMode].push(
           `${postTrashed.length} active ${postTrashed.length === 1 ? 'record would reference a trashed item' : 'records would reference trashed items'} in ${candidateMode}: ${postTrashed[0].message}`,
+        );
+      }
+      if (postSelf.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${postSelf.length} invalid self-reference(s) would result in ${candidateMode}: ${postSelf[0].message}`,
+        );
+      }
+      if (postCross.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${postCross.length} cross-universe integrity ${postCross.length === 1 ? 'violation' : 'violations'} would result in ${candidateMode}: ${postCross[0].message}`,
+        );
+      }
+      const postStruct = checkUniverseStructuralIntegrity(candidateStores);
+      if (postStruct.length > 0) {
+        blockedByMode[candidateMode].push(
+          `${postStruct.length} structural integrity ${postStruct.length === 1 ? 'violation' : 'violations'} would result in ${candidateMode}: ${postStruct[0].message}`,
         );
       }
     }
@@ -760,12 +911,21 @@ export async function validateAndPreviewBackup(
     blockedByMode.merge_overwrite.length === 0 ||
     blockedByMode.replace_all.length === 0;
 
-  const validatedEnvelope: BackupEnvelope = {
-    ...rawEnvelopeForHash,
-    stores: storesTyped,
-    storeCounts: computedCounts,
-    totalRecords: computedTotal,
-  };
+  let validatedEnvelope: BackupEnvelope;
+  if (isV1Backup && integrityValid && fatalErrors.length === 0) {
+    validatedEnvelope = await createBackupEnvelope(storesTyped, {
+      exportedAt: String(root.exportedAt),
+      appVersion: String(root.appVersion),
+      schemaVersion: ARCHIVE_SCHEMA_VERSION,
+    });
+  } else {
+    validatedEnvelope = {
+      ...rawEnvelopeForHash,
+      stores: storesTyped,
+      storeCounts: computedCounts,
+      totalRecords: computedTotal,
+    };
+  }
 
   return {
     canImport: baseValid && anyModeAllowed,
@@ -777,6 +937,9 @@ export async function validateAndPreviewBackup(
     exportedAt: validatedEnvelope.exportedAt,
     appVersion: validatedEnvelope.appVersion,
     schemaVersion: validatedEnvelope.schemaVersion,
+    migratedFromSchemaVersion,
+    originalDigest: originalDigest || null,
+    migratedUniverse,
     formatVersion: validatedEnvelope.formatVersion,
     integrityValid,
     storeCounts: computedCounts,
@@ -785,6 +948,7 @@ export async function validateAndPreviewBackup(
     fatalErrors,
     warnings,
     relationshipIssues,
+    structuralIssues,
     duplicateArchiveCodes,
     conflicts,
     newRecordsCount,
@@ -925,6 +1089,12 @@ export async function executeBackupImport(
         if (activeRelIssues.length > 0) {
           throw new Error(
             `Import aborted to prevent broken references: ${activeRelIssues[0].message}`,
+          );
+        }
+        const structuralIssues = checkUniverseStructuralIntegrity(candidateEntityStores);
+        if (structuralIssues.length > 0) {
+          throw new Error(
+            `Import aborted to prevent structural integrity violations: ${structuralIssues[0].message}`,
           );
         }
 

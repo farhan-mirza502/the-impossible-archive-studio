@@ -81,16 +81,35 @@ export function RevisionHistoryPage() {
     try {
       const table = ENTITY_REGISTRY[rev.entityType].getTable(db);
       const current = (await table.get(rev.entityId)) ?? null;
+      if (parsed.isLegacyV1UniverseEntry && !current) {
+        setExpanded({
+          revisionId: rev.id,
+          compatible: false,
+          error:
+            'Pre-v2 Universe Entry snapshot cannot be restored because the record was permanently deleted and its universe identity cannot be recovered safely.',
+          diffs: [],
+        });
+        return;
+      }
+      const snapshotForDiff = parsed.isLegacyV1UniverseEntry
+        ? ({
+            ...parsed.legacyV1Entry,
+            universeId: (current as { universeId?: string })?.universeId ?? '',
+            canonStatus: 'provisional',
+          } as unknown as Record<string, unknown>)
+        : (parsed.record as unknown as Record<string, unknown>);
       const diffs = current
         ? computeRecordDiff(
-            parsed.record as unknown as Record<string, unknown>,
+            snapshotForDiff,
             current as unknown as Record<string, unknown>,
           )
         : [];
       setExpanded({
         revisionId: rev.id,
         compatible: true,
-        snapshotRecord: parsed.record,
+        snapshotRecord: parsed.isLegacyV1UniverseEntry
+          ? (snapshotForDiff as unknown as typeof parsed.record extends null ? never : NonNullable<typeof parsed.record>)
+          : parsed.record,
         currentRecord: current,
         diffs,
       });
